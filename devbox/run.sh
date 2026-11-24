@@ -21,6 +21,6 @@ TTY=()
 exec docker run --rm "${TTY[@]}" --device /dev/kvm \
     -v "$ROOT":/work -w /work/mxcore-accel \
     -u "$(id -u):$(id -g)" --group-add "$KVM_GID" \
-    -e HOME=/work/mxcore-accel/build/home \
+    -e HOME=/work/mxcore-accel/build/home -e MXCORE_IN_DEVBOX=1 \
     ${MXCORE_DEVBOX_ARGS:-} \
     "$IMAGE" "$@"

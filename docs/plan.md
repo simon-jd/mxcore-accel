@@ -107,16 +107,16 @@ Device node: `/dev/accel/accel<N>` via `DRIVER_COMPUTE_ACCEL`.
 **Files:** Create `scripts/fetch-sources.sh`, `scripts/build-qemu.sh`, `scripts/build-kernel.sh`,
 `scripts/build-initramfs.sh`, `scripts/run-vm.sh`, `guest/kconfig.fragment`, `guest/kconfig.kcsan`, `guest/init`.
 
-- [ ] Fetch: QEMU latest 10.2.x tag (git clone --depth 1); Linux latest stable 7.x tarball from cdn.kernel.org with
+- [x] Fetch: QEMU latest 10.2.x tag (git clone --depth 1); Linux latest stable 7.x tarball from cdn.kernel.org with
   its sha256 checked against `sha256sums.asc`. Record both.
-- [ ] Kernel config: `x86_64_defconfig` + fragment: DRM, DRM_ACCEL, DRM_GEM_DMA_HELPER, DRM_SCHED, PCI_MSI, MODULES,
+- [x] Kernel config: `x86_64_defconfig` + fragment: DRM, DRM_ACCEL, DRM_GEM_DMA_HELPER, DRM_SCHED, PCI_MSI, MODULES,
   DEBUG_KERNEL, KASAN (generic), PROVE_LOCKING, DEBUG_ATOMIC_SLEEP, KMEMLEAK, DYNAMIC_DEBUG; the KCSAN fragment
   replaces KASAN with KCSAN.
-- [ ] Initramfs: busybox, `/init` that mounts proc/sys/dev/debugfs, runs `/tests/run-all.sh`, prints exactly
+- [x] Initramfs: busybox, `/init` that mounts proc/sys/dev/debugfs, runs `/tests/run-all.sh`, prints exactly
   `MXCORE-TEST: PASS` or `MXCORE-TEST: FAIL <name>` and powers off.
-- [ ] `scripts/run-vm.sh [--qemu-args ...]`: q35, `-accel kvm`, 2 vCPUs, 2 GiB, serial to `out/serial.log`, QMP on
+- [x] `scripts/run-vm.sh [--qemu-args ...]`: q35, `-accel kvm`, 2 vCPUs, 2 GiB, serial to `out/serial.log`, QMP on
   `out/qmp.sock`, timeout 300 s; exit 0 only when the serial log has `MXCORE-TEST: PASS`.
-- [ ] Verify with an empty test list: boots and passes. Commit.
+- [x] Verify with an empty test list: boots and passes. Commit.
 
 ### Task 3: C reference `mxdot_ref` (phase 0)
 

@@ -1,0 +1,20 @@
+#!/bin/busybox sh
+# PID 1 of the test guest: mount, run /tests/run-all.sh, print one verdict line, power off.
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t debugfs debugfs /sys/kernel/debug
+mkdir -p /tmp /dev/pts
+mount -t tmpfs tmp /tmp
+echo 8 > /proc/sys/kernel/printk
+
+echo "MXCORE-INIT: running tests"
+if /tests/run-all.sh; then
+    echo "MXCORE-TEST: PASS"
+else
+    echo "MXCORE-TEST: FAIL $(cat /tmp/failed 2>/dev/null || echo run-all)"
+fi
+sync
+poweroff -f

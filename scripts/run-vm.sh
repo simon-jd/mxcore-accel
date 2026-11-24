@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Boot the test guest under KVM and judge the run from the serial log.
+# Usage: scripts/run-vm.sh [--kernel kasan|kcsan] [--tests a,b] [--append "..."] [--qemu-args ARGS...]
+# Exit 0 only if out/serial.log has "MXCORE-TEST: PASS" and no kernel splat.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/run-vm.sh "$@"; fi
+
+FLAVOR=kasan
+TESTS=""
+APPEND_EXTRA=""
+QARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --kernel) FLAVOR="$2"; shift 2 ;;
+        --tests) TESTS="$2"; shift 2 ;;
+        --append) APPEND_EXTRA="$2"; shift 2 ;;
+        --qemu-args) shift; QARGS=("$@"); break ;;
+        *) echo "unknown arg $1" >&2; exit 2 ;;
+    esac
+done
+
+QEMU="${MXCORE_QEMU:-build/qemu/qemu-system-x86_64}"
+KERNEL=build/linux-$FLAVOR/arch/x86/boot/bzImage
+INITRD=out/initramfs.cpio.gz
+SERIAL="${MXCORE_SERIAL:-out/serial.log}"
+QMP="${MXCORE_QMP:-out/qmp.sock}"
+mkdir -p out
+rm -f "$SERIAL" "$QMP"
+
+APPEND="console=ttyS0 panic=-1 kasan.fault=report loglevel=7 $APPEND_EXTRA"
+[ -n "$TESTS" ] && APPEND="$APPEND MXCORE_TESTS=$TESTS"
+
+set +e
+timeout "${MXCORE_VM_TIMEOUT:-300}" "$QEMU" -machine q35 -accel kvm -cpu host -smp 2 -m 2G \
+    -nographic -no-reboot -monitor none \
+    -kernel "$KERNEL" -initrd "$INITRD" -append "$APPEND" \
+    -serial "file:$SERIAL" -qmp "unix:$QMP,server=on,wait=off" \
+    "${QARGS[@]}"
+qrc=$?
+set -e
+
+splat="$(grep -E 'BUG:|KASAN:|WARNING:|possible recursive locking|Kernel panic|KCSAN:|kmemleak: [0-9]+ new suspected' "$SERIAL" | head -5 || true)"
+if [ $qrc -eq 124 ]; then echo "run-vm: timeout"; fi
+if [ -n "$splat" ]; then
+    echo "run-vm: kernel splat:"; echo "$splat"; exit 1
+fi
+if grep -q '^MXCORE-TEST: PASS' "$SERIAL"; then
+    echo "run-vm: PASS"; exit 0
+fi
+echo "run-vm: $(grep -a '^MXCORE-TEST' "$SERIAL" || echo 'no verdict') (qemu rc=$qrc)"
+exit 1
