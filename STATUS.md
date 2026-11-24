@@ -1,3 +1,3 @@
 STATE: RUNNING
-Task 4: QEMU device with the C backend
-Note: Task 3 done; mxdot_ref matches 101276/101276 H1 vector lines (H1 9cff670).
+Task 5: Driver probe, interrupts and device node
+Note: Task 4 done (phase 0 done); mxcore-accel device + 6/6 qtests pass when built from patches/qemu.

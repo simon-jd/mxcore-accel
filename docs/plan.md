@@ -143,13 +143,13 @@ uint8_t b_scale);` exactly per the contract; `uint32_t fp32_add_rne(uint32_t x, 
 uint8_t sa, const uint8_t b[16], uint8_t sb); void *opaque; } MxBackend;` Device property `backend=c|rtl`
 (default `c`; `rtl` arrives in Task 8).
 
-- [ ] qtests first: `test_ids_and_defaults` (vendor/device, ID, VERSION, BACKEND=0, IRQ_MASK=0);
+- [x] qtests first: `test_ids_and_defaults` (vendor/device, ID, VERSION, BACKEND=0, IRQ_MASK=0);
   `test_single_gemm` (M=N=2, K=64 in guest memory; C equals values computed with `mxdot_ref` + `fp32_add_rne`);
   `test_ring_wraparound` (RING_SIZE=4, 10 descriptors); `test_bad_descriptor` (K=48 → ERROR_CODE 1, C untouched);
   `test_reset_clears` (stall, queue 3, RESET → HEAD=TAIL=0, no writes after reset); `test_fault_hooks`.
-- [ ] Implement: MMIO handlers; ring processing in a bottom half; work per descriptor scheduled on the virtual clock
+- [x] Implement: MMIO handlers; ring processing in a bottom half; work per descriptor scheduled on the virtual clock
   (cost ∝ M·N·K/32) so the guest sees asynchrony; `pci_dma_read/write`; MSI-X; QOM fault properties.
-- [ ] `scripts/build-qemu.sh` applies the patches and builds `qemu-system-x86_64` + qtests in the devbox; all qtests
+- [x] `scripts/build-qemu.sh` applies the patches and builds `qemu-system-x86_64` + qtests in the devbox; all qtests
   pass. `docs/device.md` copies the interface tables above. Commit. **Phase 0 done.**
 
 ### Task 5: Driver probe, interrupts and device node (phase 1)

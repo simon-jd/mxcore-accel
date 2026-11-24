@@ -2,3 +2,5 @@ third_party/
 build/
 .venv/
 out/
+core
+core.*

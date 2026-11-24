@@ -1,0 +1,1234 @@
+From 41438dc6392ffa71d62acac5eb2a80df581f9d99 Mon Sep 17 00:00:00 2001
+From: simon-jd <simon-jd@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 11:43:04 -0800
+Subject: [PATCH] hw/misc: add mxcore-accel MXFP4 GEMM accelerator and qtest
+
+---
+ hw/misc/Kconfig                 |   5 +
+ hw/misc/meson.build             |   1 +
+ hw/misc/mxcore_accel.c          | 490 ++++++++++++++++++++++++++++++++
+ hw/misc/mxcore_accel_backend.h  |  19 ++
+ hw/misc/mxdot_ref.c             | 146 ++++++++++
+ hw/misc/mxdot_ref.h             |  18 ++
+ tests/qtest/meson.build         |   4 +-
+ tests/qtest/mxcore-accel-test.c | 461 ++++++++++++++++++++++++++++++
+ 8 files changed, 1143 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/mxcore_accel.c
+ create mode 100644 hw/misc/mxcore_accel_backend.h
+ create mode 100644 hw/misc/mxdot_ref.c
+ create mode 100644 hw/misc/mxdot_ref.h
+ create mode 100644 tests/qtest/mxcore-accel-test.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index fccd735..353ae2c 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -30,6 +30,11 @@ config EDU
+     default y if TEST_DEVICES
+     depends on PCI && MSI_NONBROKEN
+ 
++config MXCORE_ACCEL
++    bool
++    default y if PCI_DEVICES
++    depends on PCI && MSI_NONBROKEN
++
+ config I2C_ECHO
+     bool
+     default y if TEST_DEVICES
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index b1d8d8e..5e498eb 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -1,5 +1,6 @@
+ system_ss.add(when: 'CONFIG_APPLESMC', if_true: files('applesmc.c'))
+ system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))
++system_ss.add(when: 'CONFIG_MXCORE_ACCEL', if_true: files('mxcore_accel.c', 'mxdot_ref.c'))
+ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+diff --git a/hw/misc/mxcore_accel.c b/hw/misc/mxcore_accel.c
+new file mode 100644
+index 0000000..1ecd46b
+--- /dev/null
++++ b/hw/misc/mxcore_accel.c
+@@ -0,0 +1,490 @@
++/*
++ * mxcore-accel: a PCIe MXFP4 matrix-multiply accelerator model.
++ *
++ * The guest posts 64-byte descriptors in a ring (BAR0 registers); for each one the device
++ * reads the A/B block operands by DMA, asks an mx_dot backend for every block dot product,
++ * sums them in K order with binary32 round-to-nearest-even, and writes C by DMA once the
++ * modelled execution time (on the virtual clock) has elapsed. One MSI-X vector.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/bswap.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "hw/pci/msix.h"
++#include "hw/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "mxcore_accel_backend.h"
++#include "mxdot_ref.h"
++
++#define TYPE_MXCORE_ACCEL "mxcore-accel"
++OBJECT_DECLARE_SIMPLE_TYPE(MxcoreState, MXCORE_ACCEL)
++
++#define MX_VENDOR_ID        0x1234
++#define MX_DEVICE_ID        0x11f7
++#define MX_ID_VALUE         0x4D584331u     /* "MXC1" */
++#define MX_VERSION_VALUE    0x00010000u
++
++enum {
++    R_ID              = 0x000,
++    R_VERSION         = 0x004,
++    R_CTRL            = 0x008,
++    R_STATUS          = 0x00C,
++    R_IRQ_STATUS      = 0x010,
++    R_IRQ_MASK        = 0x014,
++    R_RING_BASE_LO    = 0x018,
++    R_RING_BASE_HI    = 0x01C,
++    R_RING_SIZE       = 0x020,
++    R_RING_TAIL       = 0x024,
++    R_RING_HEAD       = 0x028,
++    R_DONE_SEQ_LO     = 0x02C,
++    R_DONE_SEQ_HI     = 0x030,
++    R_ERROR_CODE      = 0x034,
++    R_BACKEND         = 0x038,
++};
++
++#define CTRL_ENABLE     BIT(0)
++#define CTRL_RESET      BIT(1)
++#define STATUS_BUSY     BIT(0)
++#define STATUS_ERROR    BIT(1)
++#define IRQ_DONE        BIT(0)
++#define IRQ_ERROR       BIT(1)
++#define IRQ_ALL         (IRQ_DONE | IRQ_ERROR)
++
++enum {
++    ERR_NONE = 0,
++    ERR_BAD_SIZE = 1,
++    ERR_DMA = 2,
++    ERR_RING = 4,
++};
++
++#define DESC_SIZE       64
++#define BLOCK_SLOT      32
++#define MX_MAX_MN       256
++#define MX_MIN_K        32
++#define MX_MAX_K        4096
++#define MX_NS_PER_BLOCK 2           /* modelled cost per block dot product */
++#define MX_NS_FIXED     1000        /* modelled fixed cost per descriptor */
++
++struct MxcoreState {
++    PCIDevice pdev;
++    MemoryRegion mmio;
++    QEMUBH *bh;
++    QEMUTimer *timer;
++
++    char *backend_name;
++    MxBackend backend;
++    uint32_t backend_id;
++
++    /* registers */
++    uint32_t ctrl;
++    uint32_t irq_status;
++    uint32_t irq_mask;
++    uint64_t ring_base;
++    uint32_t ring_size;
++    uint32_t tail;
++    uint32_t head;
++    uint64_t completed_seq;
++    uint32_t error_code;
++    bool error;
++
++    /* the descriptor in execution */
++    bool busy;
++    bool held;                  /* finished computing, completion held by x-fault-stall */
++    uint32_t *cbuf;
++    size_t cbytes;
++    uint64_t c_addr;
++    uint64_t cur_seq;
++
++    /* fault hooks (tests only) */
++    uint32_t fault_delay_ms;
++    bool fault_drop_irq;
++    bool fault_stall;
++};
++
++static uint32_t mx_c_dot(void *opaque, const uint8_t a[16], uint8_t sa, const uint8_t b[16], uint8_t sb)
++{
++    return mxdot_ref(a, sa, b, sb);
++}
++
++static void mx_raise(MxcoreState *s, uint32_t bits)
++{
++    s->irq_status |= bits;
++    if ((bits & s->irq_mask) && msix_enabled(&s->pdev)) {
++        msix_notify(&s->pdev, 0);
++    }
++}
++
++static void mx_drop_work(MxcoreState *s)
++{
++    timer_del(s->timer);
++    g_free(s->cbuf);
++    s->cbuf = NULL;
++    s->cbytes = 0;
++    s->busy = false;
++    s->held = false;
++}
++
++static void mx_set_error(MxcoreState *s, uint32_t code)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "mxcore-accel: error %u at ring head %u\n", code, s->head);
++    mx_drop_work(s);
++    s->error = true;
++    s->error_code = code;
++    mx_raise(s, IRQ_ERROR);
++}
++
++static bool mx_ring_ok(MxcoreState *s)
++{
++    return s->ring_size >= 2 && s->ring_size <= 256 && is_power_of_2(s->ring_size) &&
++           (s->ring_base & 63) == 0 && s->tail < s->ring_size;
++}
++
++static bool mx_dma_read(MxcoreState *s, uint64_t addr, void *buf, uint64_t len)
++{
++    if (addr + len < addr) {
++        return false;
++    }
++    return pci_dma_read(&s->pdev, addr, buf, len) == MEMTX_OK;
++}
++
++/* Start the descriptor at HEAD: fetch, validate, read operands and compute C. */
++static void mx_start(MxcoreState *s)
++{
++    uint8_t d[DESC_SIZE];
++
++    if (!mx_ring_ok(s)) {
++        mx_set_error(s, ERR_RING);
++        return;
++    }
++    if (!mx_dma_read(s, s->ring_base + (uint64_t)s->head * DESC_SIZE, d, sizeof(d))) {
++        mx_set_error(s, ERR_DMA);
++        return;
++    }
++    uint64_t a_addr = ldq_le_p(d + 0), b_addr = ldq_le_p(d + 8), c_addr = ldq_le_p(d + 16);
++    uint32_t m = ldl_le_p(d + 24), n = ldl_le_p(d + 28), k = ldl_le_p(d + 32);
++    uint64_t seq = ldq_le_p(d + 40);
++
++    if (m < 1 || m > MX_MAX_MN || n < 1 || n > MX_MAX_MN ||
++        k < MX_MIN_K || k > MX_MAX_K || k % 32 != 0) {
++        mx_set_error(s, ERR_BAD_SIZE);
++        return;
++    }
++
++    uint32_t kb = k / 32;
++    uint64_t a_len = (uint64_t)m * kb * BLOCK_SLOT, b_len = (uint64_t)n * kb * BLOCK_SLOT;
++    g_autofree uint8_t *a = g_malloc(a_len);
++    g_autofree uint8_t *b = g_malloc(b_len);
++    if (!mx_dma_read(s, a_addr, a, a_len) || !mx_dma_read(s, b_addr, b, b_len) ||
++        c_addr + (uint64_t)m * n * 4 < c_addr) {
++        mx_set_error(s, ERR_DMA);
++        return;
++    }
++
++    uint32_t *c = g_new(uint32_t, (size_t)m * n);
++    for (uint32_t i = 0; i < m; i++) {
++        for (uint32_t j = 0; j < n; j++) {
++            const uint8_t *ab = a + (uint64_t)i * kb * BLOCK_SLOT;
++            const uint8_t *bb = b + (uint64_t)j * kb * BLOCK_SLOT;
++            uint32_t acc = 0;   /* +0.0 */
++            for (uint32_t q = 0; q < kb; q++, ab += BLOCK_SLOT, bb += BLOCK_SLOT) {
++                acc = fp32_add_rne(acc, s->backend.dot(s->backend.opaque, ab, ab[16], bb, bb[16]));
++            }
++            c[(size_t)i * n + j] = cpu_to_le32(acc);
++        }
++    }
++
++    s->cbuf = c;
++    s->cbytes = (size_t)m * n * 4;
++    s->c_addr = c_addr;
++    s->cur_seq = seq;
++    s->busy = true;
++    int64_t cost = MX_NS_FIXED + (int64_t)m * n * kb * MX_NS_PER_BLOCK +
++                   (int64_t)s->fault_delay_ms * SCALE_MS;
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + cost);
++}
++
++static void mx_finish(MxcoreState *s)
++{
++    if (pci_dma_write(&s->pdev, s->c_addr, s->cbuf, s->cbytes) != MEMTX_OK) {
++        mx_set_error(s, ERR_DMA);
++        return;
++    }
++    uint64_t seq = s->cur_seq;
++    mx_drop_work(s);
++    s->head = (s->head + 1) & (s->ring_size - 1);
++    s->completed_seq = seq;
++    if (s->fault_drop_irq) {
++        s->irq_status |= IRQ_DONE;
++    } else {
++        mx_raise(s, IRQ_DONE);
++    }
++    qemu_bh_schedule(s->bh);
++}
++
++static void mx_timer_cb(void *opaque)
++{
++    MxcoreState *s = opaque;
++
++    if (!s->busy) {
++        return;
++    }
++    if (s->fault_stall) {
++        s->held = true;
++        return;
++    }
++    mx_finish(s);
++}
++
++static void mx_bh(void *opaque)
++{
++    MxcoreState *s = opaque;
++
++    if (!(s->ctrl & CTRL_ENABLE) || s->error || s->busy || s->fault_stall || s->head == s->tail) {
++        return;
++    }
++    mx_start(s);
++}
++
++/* CTRL.RESET: drop queued and in-flight work and clear the ring state. Configuration
++ * (RING_BASE, RING_SIZE, IRQ_MASK) and COMPLETED_SEQ are kept. */
++static void mx_soft_reset(MxcoreState *s)
++{
++    mx_drop_work(s);
++    s->head = 0;
++    s->tail = 0;
++    s->error = false;
++    s->error_code = ERR_NONE;
++    s->irq_status = 0;
++}
++
++static uint32_t mx_status(MxcoreState *s)
++{
++    uint32_t st = 0;
++    if (s->busy || ((s->ctrl & CTRL_ENABLE) && !s->error && s->head != s->tail)) {
++        st |= STATUS_BUSY;
++    }
++    if (s->error) {
++        st |= STATUS_ERROR;
++    }
++    return st;
++}
++
++static uint64_t mx_read(void *opaque, hwaddr addr, unsigned size)
++{
++    MxcoreState *s = opaque;
++
++    switch (addr) {
++    case R_ID:            return MX_ID_VALUE;
++    case R_VERSION:       return MX_VERSION_VALUE;
++    case R_CTRL:          return s->ctrl;
++    case R_STATUS:        return mx_status(s);
++    case R_IRQ_STATUS:    return s->irq_status;
++    case R_IRQ_MASK:      return s->irq_mask;
++    case R_RING_BASE_LO:  return (uint32_t)s->ring_base;
++    case R_RING_BASE_HI:  return (uint32_t)(s->ring_base >> 32);
++    case R_RING_SIZE:     return s->ring_size;
++    case R_RING_TAIL:     return s->tail;
++    case R_RING_HEAD:     return s->head;
++    case R_DONE_SEQ_LO:   return (uint32_t)s->completed_seq;
++    case R_DONE_SEQ_HI:   return (uint32_t)(s->completed_seq >> 32);
++    case R_ERROR_CODE:    return s->error_code;
++    case R_BACKEND:       return s->backend_id;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "mxcore-accel: read of unknown register 0x%" HWADDR_PRIx "\n", addr);
++        return 0;
++    }
++}
++
++static void mx_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    MxcoreState *s = opaque;
++    uint32_t v = val;
++
++    switch (addr) {
++    case R_CTRL:
++        if (v & CTRL_RESET) {
++            mx_soft_reset(s);
++        }
++        s->ctrl = v & CTRL_ENABLE;
++        break;
++    case R_IRQ_STATUS:
++        s->irq_status &= ~(v & IRQ_ALL);
++        return;
++    case R_IRQ_MASK:
++        s->irq_mask = v & IRQ_ALL;
++        if ((s->irq_status & s->irq_mask) && msix_enabled(&s->pdev)) {
++            msix_notify(&s->pdev, 0);
++        }
++        return;
++    case R_RING_BASE_LO:
++        s->ring_base = deposit64(s->ring_base, 0, 32, v);
++        return;
++    case R_RING_BASE_HI:
++        s->ring_base = deposit64(s->ring_base, 32, 32, v);
++        return;
++    case R_RING_SIZE:
++        s->ring_size = v;
++        return;
++    case R_RING_TAIL:
++        s->tail = v;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "mxcore-accel: write to read-only/unknown register 0x%"
++                      HWADDR_PRIx "\n", addr);
++        return;
++    }
++    qemu_bh_schedule(s->bh);
++}
++
++static const MemoryRegionOps mx_mmio_ops = {
++    .read = mx_read,
++    .write = mx_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static bool mx_get_drop_irq(Object *obj, Error **errp)
++{
++    return MXCORE_ACCEL(obj)->fault_drop_irq;
++}
++
++static void mx_set_drop_irq(Object *obj, bool v, Error **errp)
++{
++    MXCORE_ACCEL(obj)->fault_drop_irq = v;
++}
++
++static bool mx_get_stall(Object *obj, Error **errp)
++{
++    return MXCORE_ACCEL(obj)->fault_stall;
++}
++
++static void mx_set_stall(Object *obj, bool v, Error **errp)
++{
++    MxcoreState *s = MXCORE_ACCEL(obj);
++
++    s->fault_stall = v;
++    if (!v && s->bh) {
++        if (s->held) {
++            s->held = false;
++            mx_finish(s);
++        } else {
++            qemu_bh_schedule(s->bh);
++        }
++    }
++}
++
++static void mx_realize(PCIDevice *pdev, Error **errp)
++{
++    MxcoreState *s = MXCORE_ACCEL(pdev);
++
++    if (!s->backend_name || !strcmp(s->backend_name, "c")) {
++        s->backend = (MxBackend) { .name = "c", .dot = mx_c_dot, .opaque = NULL };
++        s->backend_id = 0;
++    } else if (!strcmp(s->backend_name, "rtl")) {
++        error_setg(errp, "mxcore-accel: backend=rtl is not available in this build");
++        return;
++    } else {
++        error_setg(errp, "mxcore-accel: unknown backend '%s' (use c or rtl)", s->backend_name);
++        return;
++    }
++
++    pdev->config[PCI_INTERRUPT_PIN] = 0;
++    if (pci_is_express(pdev)) {
++        pcie_endpoint_cap_init(pdev, 0x80);
++    }
++    memory_region_init_io(&s->mmio, OBJECT(s), &mx_mmio_ops, s, "mxcore-accel-mmio", 4 * KiB);
++    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++    if (msix_init_exclusive_bar(pdev, 1, 2, errp)) {
++        return;
++    }
++    msix_vector_use(pdev, 0);
++
++    s->bh = qemu_bh_new_guarded(mx_bh, s, &DEVICE(pdev)->mem_reentrancy_guard);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mx_timer_cb, s);
++}
++
++static void mx_exit(PCIDevice *pdev)
++{
++    MxcoreState *s = MXCORE_ACCEL(pdev);
++
++    mx_drop_work(s);
++    timer_free(s->timer);
++    qemu_bh_delete(s->bh);
++    s->bh = NULL;
++    msix_vector_unuse(pdev, 0);
++    msix_uninit_exclusive_bar(pdev);
++}
++
++static void mx_reset(DeviceState *dev)
++{
++    MxcoreState *s = MXCORE_ACCEL(dev);
++
++    mx_soft_reset(s);
++    s->ctrl = 0;
++    s->irq_mask = 0;
++    s->ring_base = 0;
++    s->ring_size = 0;
++    s->completed_seq = 0;
++}
++
++static void mx_instance_init(Object *obj)
++{
++    MxcoreState *s = MXCORE_ACCEL(obj);
++
++    object_property_add_uint32_ptr(obj, "x-fault-delay-ms", &s->fault_delay_ms, OBJ_PROP_FLAG_READWRITE);
++    object_property_add_bool(obj, "x-fault-drop-irq", mx_get_drop_irq, mx_set_drop_irq);
++    object_property_add_bool(obj, "x-fault-stall", mx_get_stall, mx_set_stall);
++}
++
++static const Property mx_props[] = {
++    DEFINE_PROP_STRING("backend", MxcoreState, backend_name),
++};
++
++static const VMStateDescription vmstate_mx = {
++    .name = "mxcore-accel",
++    .unmigratable = 1,
++};
++
++static void mx_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = mx_realize;
++    k->exit = mx_exit;
++    k->vendor_id = MX_VENDOR_ID;
++    k->device_id = MX_DEVICE_ID;
++    k->revision = 1;
++    k->class_id = PCI_CLASS_PROCESSOR_CO;
++    dc->desc = "MXCore MXFP4 GEMM accelerator";
++    dc->vmsd = &vmstate_mx;
++    device_class_set_props(dc, mx_props);
++    device_class_set_legacy_reset(dc, mx_reset);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo mx_types[] = {
++    {
++        .name          = TYPE_MXCORE_ACCEL,
++        .parent        = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(MxcoreState),
++        .instance_init = mx_instance_init,
++        .class_init    = mx_class_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_PCIE_DEVICE },
++            { },
++        },
++    },
++};
++
++DEFINE_TYPES(mx_types)
+diff --git a/hw/misc/mxcore_accel_backend.h b/hw/misc/mxcore_accel_backend.h
+new file mode 100644
+index 0000000..d57c3af
+--- /dev/null
++++ b/hw/misc/mxcore_accel_backend.h
+@@ -0,0 +1,19 @@
++/*
++ * mxcore-accel: swappable mx_dot backend (contracts/mx_dot.md).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_MISC_MXCORE_ACCEL_BACKEND_H
++#define HW_MISC_MXCORE_ACCEL_BACKEND_H
++
++/*
++ * One MXFP4 block dot product: a/b hold 32 E2M1 elements (element 2j in the low nibble of
++ * byte j), sa/sb are E8M0 scales; returns the binary32 bit pattern rounded once (RNE).
++ */
++typedef struct MxBackend {
++    const char *name;
++    uint32_t (*dot)(void *opaque, const uint8_t a[16], uint8_t sa, const uint8_t b[16], uint8_t sb);
++    void *opaque;
++} MxBackend;
++
++#endif
+diff --git a/hw/misc/mxdot_ref.c b/hw/misc/mxdot_ref.c
+new file mode 100644
+index 0000000..5811641
+--- /dev/null
++++ b/hw/misc/mxdot_ref.c
+@@ -0,0 +1,146 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * C reference for the mx_dot contract (contracts/mx_dot.md). Integer arithmetic only.
++ */
++#include "mxdot_ref.h"
++
++#define FP32_QNAN 0x7FC00000u
++#define FP32_INF  0x7F800000u
++
++/* q(x) = 2*|value| for E2M1 magnitude codes 0..7 */
++static const int8_t q_tab[8] = {0, 1, 2, 3, 4, 6, 8, 12};
++
++static int msb64(uint64_t v)
++{
++    int p = 0;
++    while (v >>= 1)
++        p++;
++    return p;
++}
++
++/*
++ * Round (m + f) * 2^e to binary32 with round-to-nearest-even, where 0 <= f < 1 and
++ * f > 0 iff sticky. Returns the bit pattern with the given sign (0 or 0x80000000).
++ * The sticky fraction only matters when bits are shifted out (shift > 0), which is
++ * the case for every caller that sets it.
++ */
++static uint32_t pack_rne(uint32_t sign, uint64_t m, int e, int sticky)
++{
++    if (m == 0)
++        return sign;
++
++    int p = msb64(m);
++    /* Result unit (ulp) exponent: 2^(p+e-23) for normals, never below 2^-149. */
++    int shift = p - 23;
++    if (e + shift < -149)
++        shift = -149 - e;
++
++    uint64_t mant;
++    if (shift <= 0) {
++        mant = m << -shift;            /* exact; p - shift <= 23, so no overflow */
++    } else if (shift > 64) {
++        mant = 0;                      /* m < 2^64 <= half ulp: rounds to zero */
++    } else {
++        uint64_t rem, half;
++        if (shift == 64) {
++            mant = 0;
++            rem = m;
++        } else {
++            mant = m >> shift;
++            rem = m & ((1ull << shift) - 1);
++        }
++        half = 1ull << (shift - 1);
++        if (rem > half || (rem == half && (sticky || (mant & 1))))
++            mant++;
++    }
++    int ue = e + shift;                /* value = mant * 2^ue */
++    if (mant == (1ull << 24)) {
++        mant >>= 1;
++        ue++;
++    }
++    if (mant == 0)
++        return sign;
++    if (mant < (1ull << 23))           /* subnormal: ue == -149 */
++        return sign | (uint32_t)mant;
++    int be = ue + 150;                 /* biased exponent of a normal with 24-bit mant */
++    if (be >= 255)
++        return sign | FP32_INF;
++    return sign | ((uint32_t)be << 23) | ((uint32_t)mant & 0x7FFFFF);
++}
++
++uint32_t mxdot_ref(const uint8_t a[16], uint8_t a_scale, const uint8_t b[16], uint8_t b_scale)
++{
++    if (a_scale == 0xFF || b_scale == 0xFF)
++        return FP32_QNAN;
++
++    int32_t s = 0;
++    for (int i = 0; i < 32; i++) {
++        int sh = (i & 1) * 4;
++        int ca = (a[i / 2] >> sh) & 0xF;
++        int cb = (b[i / 2] >> sh) & 0xF;
++        int32_t prod = q_tab[ca & 7] * q_tab[cb & 7];
++        s += ((ca ^ cb) & 8) ? -prod : prod;
++    }
++    if (s == 0)
++        return 0;
++
++    uint32_t sign = s < 0 ? 0x80000000u : 0;
++    uint64_t mag = (uint64_t)(s < 0 ? -s : s);
++    return pack_rne(sign, mag, (int)a_scale + (int)b_scale - 256, 0);
++}
++
++uint32_t fp32_add_rne(uint32_t x, uint32_t y)
++{
++    uint32_t ex = (x >> 23) & 0xFF, ey = (y >> 23) & 0xFF;
++    uint32_t fx = x & 0x7FFFFF, fy = y & 0x7FFFFF;
++    uint32_t sx = x & 0x80000000u, sy = y & 0x80000000u;
++
++    if ((ex == 0xFF && fx) || (ey == 0xFF && fy))
++        return FP32_QNAN;
++    if (ex == 0xFF || ey == 0xFF) {
++        if (ex == 0xFF && ey == 0xFF && sx != sy)
++            return FP32_QNAN;
++        return ex == 0xFF ? x : y;
++    }
++    if ((x & 0x7FFFFFFF) == 0 && (y & 0x7FFFFFFF) == 0)
++        return sx & sy;                /* -0 only if both are -0 */
++    if ((x & 0x7FFFFFFF) == 0)
++        return y;
++    if ((y & 0x7FFFFFFF) == 0)
++        return x;
++
++    /* value = m * 2^(E - 150), E >= 1 (subnormals use E = 1 without the hidden bit) */
++    uint64_t mx = ex ? (fx | 0x800000u) : fx;
++    uint64_t my = ey ? (fy | 0x800000u) : fy;
++    int Ex = ex ? (int)ex : 1, Ey = ey ? (int)ey : 1;
++
++    /* Order so that |x| >= |y|. */
++    if (Ey > Ex || (Ey == Ex && my > mx)) {
++        uint64_t tm = mx; mx = my; my = tm;
++        int te = Ex; Ex = Ey; Ey = te;
++        uint32_t ts = sx; sx = sy; sy = ts;
++    }
++
++    const int G = 39;                  /* guard bits: mantissas < 2^24, so < 2^63 after shift */
++    uint64_t X = mx << G, Y;
++    int d = Ex - Ey, sticky = 0;
++    if (d >= 63) {
++        Y = 0;
++        sticky = my != 0;
++    } else {
++        uint64_t Ys = my << G;
++        Y = Ys >> d;
++        sticky = (Y << d) != Ys;
++    }
++
++    uint64_t m;
++    if (sx == sy) {
++        m = X + Y;
++    } else {
++        /* true difference lies in (X - Y - 1, X - Y) when sticky */
++        m = X - Y - (uint64_t)sticky;
++        if (m == 0 && !sticky)
++            return 0;                  /* exact cancellation: +0 under RNE */
++    }
++    return pack_rne(sx, m, Ex - 150 - G, sticky);
++}
+diff --git a/hw/misc/mxdot_ref.h b/hw/misc/mxdot_ref.h
+new file mode 100644
+index 0000000..a5e2f58
+--- /dev/null
++++ b/hw/misc/mxdot_ref.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * C reference for the mx_dot contract (contracts/mx_dot.md): one MXFP4 block dot product,
++ * rounded once to binary32 (RNE), and the binary32 RNE addition used for the K-order sum.
++ * Integer arithmetic only.
++ */
++#ifndef MXDOT_REF_H
++#define MXDOT_REF_H
++
++#include <stdint.h>
++
++/* a/b: 32 E2M1 elements, element 2j in the low nibble of byte j; scales are E8M0. */
++uint32_t mxdot_ref(const uint8_t a[16], uint8_t a_scale, const uint8_t b[16], uint8_t b_scale);
++
++/* x + y in binary32, round to nearest even. Any NaN result is the canonical 0x7FC00000. */
++uint32_t fp32_add_rne(uint32_t x, uint32_t y);
++
++#endif
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index cddb086..d054012 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -135,7 +135,8 @@ else
+   dbus_vmstate1 = []
+ endif
+ 
+-qtests_x86_64 = qtests_i386
++qtests_x86_64 = qtests_i386 + \
++  (config_all_devices.has_key('CONFIG_MXCORE_ACCEL') ? ['mxcore-accel-test'] : [])
+ 
+ qtests_alpha = ['boot-serial-test'] + \
+   qtests_filter + \
+@@ -393,6 +394,7 @@ qtests = {
+   'virtio-net-failover': migration_files,
+   'vmgenid-test': files('boot-sector.c', 'acpi-utils.c'),
+   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
++  'mxcore-accel-test': files('../../hw/misc/mxdot_ref.c'),
+ }
+ 
+ if vnc.found()
+diff --git a/tests/qtest/mxcore-accel-test.c b/tests/qtest/mxcore-accel-test.c
+new file mode 100644
+index 0000000..33d054e
+--- /dev/null
++++ b/tests/qtest/mxcore-accel-test.c
+@@ -0,0 +1,461 @@
++/*
++ * QTest for the mxcore-accel PCIe MXFP4 GEMM device.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "libqtest.h"
++#include "libqos/pci.h"
++#include "libqos/pci-pc.h"
++#include "hw/pci/pci_regs.h"
++#include "../../hw/misc/mxdot_ref.h"
++
++#define MX_ID              0x000
++#define MX_VERSION         0x004
++#define MX_CTRL            0x008
++#define MX_STATUS          0x00C
++#define MX_IRQ_STATUS      0x010
++#define MX_IRQ_MASK        0x014
++#define MX_RING_BASE_LO    0x018
++#define MX_RING_BASE_HI    0x01C
++#define MX_RING_SIZE       0x020
++#define MX_RING_TAIL       0x024
++#define MX_RING_HEAD       0x028
++#define MX_DONE_SEQ_LO     0x02C
++#define MX_DONE_SEQ_HI     0x030
++#define MX_ERROR_CODE      0x034
++#define MX_BACKEND         0x038
++
++#define CTRL_ENABLE  1u
++#define CTRL_RESET   2u
++#define ST_BUSY      1u
++#define ST_ERROR     2u
++#define IRQ_DONE     1u
++#define IRQ_ERROR    2u
++
++/* Fixed guest-physical layout inside the default 128 MiB of RAM */
++#define RING_GPA   0x00100000ull
++#define MSI_GPA    0x00080000ull
++#define MSI_DATA   0x4d58u
++#define A_GPA      0x00200000ull
++#define B_GPA      0x00400000ull
++#define C_GPA      0x00600000ull
++
++#define QOM_PATH "/machine/peripheral/mx"
++
++typedef struct Mx {
++    QTestState *qts;
++    QPCIBus *bus;
++    QPCIDevice *dev;
++    QPCIBar bar;
++} Mx;
++
++static void mx_start(Mx *m, const char *extra)
++{
++    m->qts = qtest_initf("-machine q35 -device mxcore-accel,id=mx,addr=04.0 %s", extra ? extra : "");
++    m->bus = qpci_new_pc(m->qts, NULL);
++    m->dev = qpci_device_find(m->bus, QPCI_DEVFN(4, 0));
++    g_assert(m->dev);
++    qpci_device_enable(m->dev);
++    m->bar = qpci_iomap(m->dev, 0, NULL);
++}
++
++static void mx_stop(Mx *m)
++{
++    g_free(m->dev);
++    qpci_free_pc(m->bus);
++    qtest_quit(m->qts);
++}
++
++static uint32_t rd(Mx *m, uint32_t off) { return qpci_io_readl(m->dev, m->bar, off); }
++static void wr(Mx *m, uint32_t off, uint32_t v) { qpci_io_writel(m->dev, m->bar, off, v); }
++static uint64_t done_seq(Mx *m) { return rd(m, MX_DONE_SEQ_LO) | (uint64_t)rd(m, MX_DONE_SEQ_HI) << 32; }
++
++static void set_fault(Mx *m, const char *prop, const char *json_value)
++{
++    /* json_value is "true", "false" or a decimal integer */
++    if (!strcmp(json_value, "true") || !strcmp(json_value, "false")) {
++        qtest_qmp_assert_success(m->qts,
++            "{'execute':'qom-set','arguments':{'path':%s,'property':%s,'value':%i}}",
++            QOM_PATH, prop, (int)!strcmp(json_value, "true"));
++    } else {
++        qtest_qmp_assert_success(m->qts,
++            "{'execute':'qom-set','arguments':{'path':%s,'property':%s,'value':%d}}",
++            QOM_PATH, prop, atoi(json_value));
++    }
++}
++
++/* MSI-X vector 0 writes MSI_DATA to MSI_GPA (plain RAM), so the test can observe interrupts. */
++static void msix_setup(Mx *m)
++{
++    qpci_msix_enable(m->dev);
++    uint64_t off = m->dev->msix_table_off;
++    qpci_io_writel(m->dev, m->dev->msix_table_bar, off + PCI_MSIX_ENTRY_LOWER_ADDR, (uint32_t)MSI_GPA);
++    qpci_io_writel(m->dev, m->dev->msix_table_bar, off + PCI_MSIX_ENTRY_UPPER_ADDR, 0);
++    qpci_io_writel(m->dev, m->dev->msix_table_bar, off + PCI_MSIX_ENTRY_DATA, MSI_DATA);
++    qpci_io_writel(m->dev, m->dev->msix_table_bar, off + PCI_MSIX_ENTRY_VECTOR_CTRL, 0);
++    qtest_writel(m->qts, MSI_GPA, 0);
++}
++
++static bool msi_fired(Mx *m)
++{
++    uint32_t v = qtest_readl(m->qts, MSI_GPA);
++    qtest_writel(m->qts, MSI_GPA, 0);
++    return v == MSI_DATA;
++}
++
++static void ring_setup(Mx *m, uint32_t size)
++{
++    wr(m, MX_RING_BASE_LO, (uint32_t)RING_GPA);
++    wr(m, MX_RING_BASE_HI, (uint32_t)(RING_GPA >> 32));
++    wr(m, MX_RING_SIZE, size);
++    wr(m, MX_IRQ_MASK, IRQ_DONE | IRQ_ERROR);
++    wr(m, MX_CTRL, CTRL_ENABLE);
++}
++
++static void put_desc(Mx *m, uint32_t idx, uint64_t a, uint64_t b, uint64_t c,
++                     uint32_t M, uint32_t N, uint32_t K, uint64_t seq)
++{
++    uint8_t d[64] = {0};
++    uint64_t q[3] = {cpu_to_le64(a), cpu_to_le64(b), cpu_to_le64(c)};
++    uint32_t w[4] = {cpu_to_le32(M), cpu_to_le32(N), cpu_to_le32(K), 0};
++    uint64_t s = cpu_to_le64(seq);
++    memcpy(d, q, 24);
++    memcpy(d + 24, w, 16);
++    memcpy(d + 40, &s, 8);
++    qtest_memwrite(m->qts, RING_GPA + idx * 64ull, d, 64);
++}
++
++/* Step the virtual clock until COMPLETED_SEQ reaches seq (or give up). */
++static bool wait_seq(Mx *m, uint64_t seq, int64_t max_ns)
++{
++    for (int64_t t = 0; t <= max_ns; t += 100000) {
++        if (done_seq(m) >= seq) {
++            return true;
++        }
++        qtest_clock_step(m->qts, 100000);
++    }
++    return done_seq(m) >= seq;
++}
++
++static uint64_t rng_state = 0x123456789abcdefull;
++static uint64_t rng(void)
++{
++    rng_state ^= rng_state << 13;
++    rng_state ^= rng_state >> 7;
++    rng_state ^= rng_state << 17;
++    return rng_state;
++}
++
++/* Random operands: count blocks of 32 bytes (16 element bytes, scale, 15 zero bytes). */
++static uint8_t *rand_blocks(size_t count)
++{
++    uint8_t *p = g_malloc0(count * 32);
++    for (size_t i = 0; i < count; i++) {
++        for (int j = 0; j < 16; j++) {
++            p[i * 32 + j] = (uint8_t)rng();
++        }
++        p[i * 32 + 16] = 118 + rng() % 20;
++    }
++    return p;
++}
++
++static uint32_t *expected_c(const uint8_t *a, const uint8_t *b, uint32_t M, uint32_t N, uint32_t K)
++{
++    uint32_t kb = K / 32;
++    uint32_t *c = g_new0(uint32_t, M * N);
++    for (uint32_t i = 0; i < M; i++) {
++        for (uint32_t j = 0; j < N; j++) {
++            uint32_t acc = 0;
++            for (uint32_t k = 0; k < kb; k++) {
++                const uint8_t *ab = a + (i * kb + k) * 32, *bb = b + (j * kb + k) * 32;
++                acc = fp32_add_rne(acc, mxdot_ref(ab, ab[16], bb, bb[16]));
++            }
++            c[i * N + j] = acc;
++        }
++    }
++    return c;
++}
++
++static void fill_c(Mx *m, uint64_t c, uint32_t M, uint32_t N, uint8_t pattern)
++{
++    qtest_memset(m->qts, c, pattern, M * N * 4);
++}
++
++static bool c_is_pattern(Mx *m, uint64_t c, uint32_t M, uint32_t N, uint8_t pattern)
++{
++    g_autofree uint8_t *buf = g_malloc(M * N * 4);
++    qtest_memread(m->qts, c, buf, M * N * 4);
++    for (uint32_t i = 0; i < M * N * 4; i++) {
++        if (buf[i] != pattern) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* Load random A/B for one GEMM at the given addresses; return the expected C. */
++static uint32_t *load_case(Mx *m, uint64_t a_gpa, uint64_t b_gpa, uint32_t M, uint32_t N, uint32_t K)
++{
++    g_autofree uint8_t *a = rand_blocks(M * (K / 32));
++    g_autofree uint8_t *b = rand_blocks(N * (K / 32));
++    qtest_memwrite(m->qts, a_gpa, a, M * (K / 32) * 32);
++    qtest_memwrite(m->qts, b_gpa, b, N * (K / 32) * 32);
++    return expected_c(a, b, M, N, K);
++}
++
++static void assert_c(Mx *m, uint64_t c_gpa, const uint32_t *want, uint32_t M, uint32_t N)
++{
++    g_autofree uint32_t *got = g_new0(uint32_t, M * N);
++    qtest_memread(m->qts, c_gpa, got, M * N * 4);
++    for (uint32_t i = 0; i < M * N; i++) {
++        if (le32_to_cpu(got[i]) != want[i]) {
++            g_test_message("C[%u] = 0x%08x, want 0x%08x", i, le32_to_cpu(got[i]), want[i]);
++        }
++        g_assert_cmphex(le32_to_cpu(got[i]), ==, want[i]);
++    }
++}
++
++static void test_ids_and_defaults(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    g_assert_cmphex(qpci_config_readw(m.dev, PCI_VENDOR_ID), ==, 0x1234);
++    g_assert_cmphex(qpci_config_readw(m.dev, PCI_DEVICE_ID), ==, 0x11f7);
++    g_assert_cmphex(rd(&m, MX_ID), ==, 0x4D584331);
++    g_assert_cmphex(rd(&m, MX_VERSION), ==, 0x00010000);
++    g_assert_cmphex(rd(&m, MX_BACKEND), ==, 0);
++    g_assert_cmphex(rd(&m, MX_IRQ_MASK), ==, 0);
++    g_assert_cmphex(rd(&m, MX_CTRL), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, 0);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, 0);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    /* ID/VERSION are read-only */
++    wr(&m, MX_ID, 0);
++    g_assert_cmphex(rd(&m, MX_ID), ==, 0x4D584331);
++    mx_stop(&m);
++}
++
++static void test_single_gemm(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++    fill_c(&m, C_GPA, 2, 2, 0xA5);
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    wr(&m, MX_RING_TAIL, 1);
++    /* Work is scheduled on the virtual clock: nothing completes before time advances. */
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_true(c_is_pattern(&m, C_GPA, 2, 2, 0xA5));
++    g_assert_true(wait_seq(&m, 1, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA, want, 2, 2);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 1);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_DONE);
++    g_assert_cmphex(rd(&m, MX_STATUS) & (ST_BUSY | ST_ERROR), ==, 0);
++    g_assert_true(msi_fired(&m));
++    wr(&m, MX_IRQ_STATUS, IRQ_DONE);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
++    mx_stop(&m);
++}
++
++static void test_ring_wraparound(void)
++{
++    Mx m;
++    const uint32_t M = 3, N = 5, K = 96, total = 10;
++    uint32_t *want[10];
++    uint32_t tail = 0;
++    uint64_t seq = 0;
++
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    for (uint32_t i = 0; i < total; i++) {
++        want[i] = load_case(&m, A_GPA + i * 0x10000, B_GPA + i * 0x10000, M, N, K);
++        fill_c(&m, C_GPA + i * 0x1000, M, N, 0xA5);
++    }
++    /* Keep at most 3 descriptors outstanding (one slot stays empty), batches of 1..3. */
++    for (uint32_t i = 0; i < total;) {
++        uint32_t batch = MIN(1 + i % 3, total - i);
++        for (uint32_t j = 0; j < batch; j++, i++) {
++            put_desc(&m, tail, A_GPA + i * 0x10000, B_GPA + i * 0x10000, C_GPA + i * 0x1000, M, N, K, i + 1);
++            tail = (tail + 1) % 4;
++        }
++        seq = i;
++        wr(&m, MX_RING_TAIL, tail);
++        g_assert_true(wait_seq(&m, seq, 10 * 1000 * 1000));
++        g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, tail);
++    }
++    g_assert_cmpuint(done_seq(&m), ==, total);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, total % 4);
++    for (uint32_t i = 0; i < total; i++) {
++        assert_c(&m, C_GPA + i * 0x1000, want[i], M, N);
++        g_free(want[i]);
++    }
++    mx_stop(&m);
++}
++
++static void check_bad(Mx *m, uint32_t M, uint32_t N, uint32_t K, uint64_t a, uint32_t code)
++{
++    wr(m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmphex(rd(m, MX_CTRL), ==, CTRL_ENABLE);
++    g_assert_cmphex(rd(m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(m, MX_ERROR_CODE), ==, 0);
++    fill_c(m, C_GPA, 16, 16, 0x5A);
++    uint64_t before = done_seq(m);
++    put_desc(m, 0, a, B_GPA, C_GPA, M, N, K, before + 1);
++    wr(m, MX_RING_TAIL, 1);
++    qtest_clock_step(m->qts, 10 * 1000 * 1000);
++    g_assert_cmphex(rd(m, MX_ERROR_CODE), ==, code);
++    g_assert_cmphex(rd(m, MX_STATUS) & ST_ERROR, ==, ST_ERROR);
++    g_assert_cmphex(rd(m, MX_IRQ_STATUS) & IRQ_ERROR, ==, IRQ_ERROR);
++    g_assert_true(msi_fired(m));
++    g_assert_cmpuint(done_seq(m), ==, before);
++    g_assert_true(c_is_pattern(m, C_GPA, 16, 16, 0x5A));
++    wr(m, MX_IRQ_STATUS, IRQ_ERROR | IRQ_DONE);
++}
++
++static void test_bad_descriptor(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    g_autofree uint32_t *unused = load_case(&m, A_GPA, B_GPA, 16, 16, 128);
++    check_bad(&m, 2, 2, 48, A_GPA, 1);      /* K % 32 != 0 */
++    check_bad(&m, 0, 2, 64, A_GPA, 1);      /* M = 0 */
++    check_bad(&m, 2, 0, 64, A_GPA, 1);      /* N = 0 */
++    check_bad(&m, 257, 2, 64, A_GPA, 1);    /* M > 256 */
++    check_bad(&m, 2, 257, 64, A_GPA, 1);    /* N > 256 */
++    check_bad(&m, 2, 2, 0, A_GPA, 1);       /* K < 32 */
++    check_bad(&m, 2, 2, 4128, A_GPA, 1);    /* K > 4096 */
++    check_bad(&m, 2, 2, 64, 0xfffffffffff00000ull, 2); /* A outside guest memory: DMA fault */
++
++    /* Misconfigured ring: size not a power of two */
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    wr(&m, MX_RING_SIZE, 3);
++    wr(&m, MX_RING_TAIL, 1);
++    qtest_clock_step(m.qts, 1000000);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, 4);
++    g_assert_cmphex(rd(&m, MX_STATUS) & ST_ERROR, ==, ST_ERROR);
++
++    /* After reset and a sane ring, a good descriptor works again. */
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    ring_setup(&m, 4);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++    uint64_t seq = done_seq(&m) + 1;
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, seq);
++    wr(&m, MX_RING_TAIL, 1);
++    g_assert_true(wait_seq(&m, seq, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA, want, 2, 2);
++    g_assert_cmphex(rd(&m, MX_STATUS) & ST_ERROR, ==, 0);
++    mx_stop(&m);
++}
++
++static void test_reset_clears(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 4, 4, 64);
++    for (int i = 0; i < 3; i++) {
++        fill_c(&m, C_GPA + i * 0x1000, 4, 4, 0xA5);
++        put_desc(&m, i, A_GPA, B_GPA, C_GPA + i * 0x1000, 4, 4, 64, i + 1);
++    }
++    set_fault(&m, "x-fault-stall", "true");
++    wr(&m, MX_RING_TAIL, 3);
++    qtest_clock_step(m.qts, 50 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 3);
++
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmphex(rd(&m, MX_CTRL), ==, CTRL_ENABLE);  /* RESET self-clears */
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, 0);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
++
++    /* Even with the stall released, the dropped work never writes C. */
++    set_fault(&m, "x-fault-stall", "false");
++    qtest_clock_step(m.qts, 50 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    for (int i = 0; i < 3; i++) {
++        g_assert_true(c_is_pattern(&m, C_GPA + i * 0x1000, 4, 4, 0xA5));
++    }
++
++    /* The ring works again from index 0. */
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 4, 4, 64, 7);
++    wr(&m, MX_RING_TAIL, 1);
++    g_assert_true(wait_seq(&m, 7, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA, want, 4, 4);
++    mx_stop(&m);
++}
++
++static void test_fault_hooks(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 8);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++
++    /* x-fault-delay-ms: completion is pushed out by the delay. */
++    set_fault(&m, "x-fault-delay-ms", "50");
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    wr(&m, MX_RING_TAIL, 1);
++    qtest_clock_step(m.qts, 40 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    qtest_clock_step(m.qts, 20 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 1);
++    g_assert_true(msi_fired(&m));
++    set_fault(&m, "x-fault-delay-ms", "0");
++    wr(&m, MX_IRQ_STATUS, IRQ_DONE);
++
++    /* x-fault-drop-irq: the work completes, but no interrupt is raised. */
++    set_fault(&m, "x-fault-drop-irq", "true");
++    put_desc(&m, 1, A_GPA, B_GPA, C_GPA + 0x1000, 2, 2, 64, 2);
++    wr(&m, MX_RING_TAIL, 2);
++    g_assert_true(wait_seq(&m, 2, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA + 0x1000, want, 2, 2);
++    g_assert_false(msi_fired(&m));
++    set_fault(&m, "x-fault-drop-irq", "false");
++
++    /* x-fault-stall: nothing is processed until the stall is cleared. */
++    set_fault(&m, "x-fault-stall", "true");
++    put_desc(&m, 2, A_GPA, B_GPA, C_GPA + 0x2000, 2, 2, 64, 3);
++    wr(&m, MX_RING_TAIL, 3);
++    qtest_clock_step(m.qts, 50 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 2);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 2);
++    set_fault(&m, "x-fault-stall", "false");
++    g_assert_true(wait_seq(&m, 3, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA + 0x2000, want, 2, 2);
++    g_assert_true(msi_fired(&m));
++
++    /* IRQ_MASK gates the interrupt but not IRQ_STATUS. */
++    wr(&m, MX_IRQ_STATUS, IRQ_DONE);
++    wr(&m, MX_IRQ_MASK, 0);
++    put_desc(&m, 3, A_GPA, B_GPA, C_GPA + 0x3000, 2, 2, 64, 4);
++    wr(&m, MX_RING_TAIL, 4);
++    g_assert_true(wait_seq(&m, 4, 10 * 1000 * 1000));
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_DONE);
++    g_assert_false(msi_fired(&m));
++    mx_stop(&m);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/mxcore-accel/ids_and_defaults", test_ids_and_defaults);
++    qtest_add_func("/mxcore-accel/single_gemm", test_single_gemm);
++    qtest_add_func("/mxcore-accel/ring_wraparound", test_ring_wraparound);
++    qtest_add_func("/mxcore-accel/bad_descriptor", test_bad_descriptor);
++    qtest_add_func("/mxcore-accel/reset_clears", test_reset_clears);
++    qtest_add_func("/mxcore-accel/fault_hooks", test_fault_hooks);
++    return g_test_run();
++}
