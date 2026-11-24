@@ -189,6 +189,8 @@ static void hostctl(const char *req)
         die("hostctl %s failed", req);
 }
 
+static double now_ms(void);
+
 static void run_one(int fd, const char *name)
 {
     struct mxcase cs;
@@ -197,12 +199,16 @@ static void run_one(int fd, const char *name)
     memcpy(a.map, cs.a, cs.a_len);
     memcpy(b.map, cs.b, cs.b_len);
     memset(c.map, 0xA5, cs.c_len);
+    double t0 = now_ms();
     uint64_t seq = submit(fd, &a, &b, &c, cs.m, cs.n, cs.k);
-    int st = wait_seq(fd, seq, 10LL * 1000 * 1000 * 1000);
+    /* 60 s: the RTL backend needs ~8 s for the max case (the driver extends its timeout while PROGRESS moves) */
+    int st = wait_seq(fd, seq, 60LL * 1000 * 1000 * 1000);
+    double dt = now_ms() - t0;
     if (st)
         die("%s: wait status %d", name, st);
     check_c(&cs, c.map, name);
-    printf("%s: %ux%ux%u seq %" PRIu64 " bit-exact\n", name, cs.m, cs.n, cs.k, seq);
+    printf("%s: %ux%ux%u seq %" PRIu64 " bit-exact, %.1f ms submit to done, backend %s\n", name, cs.m, cs.n,
+           cs.k, seq, dt, reg("BACKEND") ? "rtl" : "c");
     bo_close(fd, &a);
     bo_close(fd, &b);
     bo_close(fd, &c);

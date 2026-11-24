@@ -53,7 +53,11 @@ struct mxcore_dev {
 	atomic_t resets;
 	atomic_t timeouts;
 	atomic_t lost_irqs;
+	atomic_t extensions;		/* timeouts let run on because PROGRESS moved */
 };
+
+/* A job whose timeout fires while the device is still making progress gets at most this many more. */
+#define MXCORE_MAX_EXTENSIONS	120
 
 static inline struct mxcore_dev *to_mxcore(struct drm_device *drm)
 {
@@ -87,6 +91,8 @@ struct mxcore_job {
 	struct mxcore_desc desc;	/* ready at submit; seq filled in by run_job, reused by replay */
 	struct dma_fence *hw_fence;	/* allocated at submit, initialised by run_job */
 	bool hw_fence_live;		/* dma_fence_init() done: release with put, else kfree */
+	u32 progress;			/* PROGRESS at run_job / at the last timeout extension */
+	u32 extensions;			/* timeouts extended so far (timeout handler only) */
 	struct list_head node;		/* mx->inflight, under job_lock */
 };
 

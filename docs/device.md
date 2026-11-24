@@ -5,8 +5,13 @@ The source is `patches/qemu/` (applied to QEMU v10.2.4 by `scripts/build-qemu.sh
 `qemu-device/`), plus `tests/qtest/mxcore-accel-test.c`. Kconfig `MXCORE_ACCEL` defaults to y when `PCI_DEVICES` is set.
 
 ```
--device mxcore-accel[,backend=c|rtl]      # backend=rtl arrives in Task 8; today it is a realize error
+-device mxcore-accel[,backend=c|rtl][,rtl-lib=PATH]
 ```
+
+- `backend=c` (default) is the C reference `mxdot_ref`, computed inline.
+- `backend=rtl` loads the RTL backend library: `rtl-lib`, else `$MXCORE_RTL_LIB`. The library is
+  `build/rtl-backend/libmxdot_rtl.so`, made by `rtl-backend/build.sh`; it wraps H1's `mx_dot`, Verilated. Realize
+  fails if the library is missing or its ABI (`mxdot_rtl_abi()`) is not `MXDOT_RTL_ABI`.
 
 ## PCI identity
 
@@ -40,8 +45,9 @@ not a product, so the ID is not registered with anyone.
 | 0x028 | RING_HEAD | RO | index of the next descriptor the device will read |
 | 0x02C | COMPLETED_SEQ_LO | RO | `seq` of the last finished descriptor (low 32 bits) |
 | 0x030 | COMPLETED_SEQ_HI | RO | high 32 bits |
-| 0x034 | ERROR_CODE | RO | 0 none; 1 bad size; 2 DMA fault; 3 reserved; 4 ring misconfigured |
+| 0x034 | ERROR_CODE | RO | 0 none; 1 bad size; 2 DMA fault; 3 reserved; 4 ring misconfigured; 5 backend failure |
 | 0x038 | BACKEND | RO | 0 C reference; 1 RTL |
+| 0x03C | PROGRESS | RO | free-running count (mod 2^32) of block dot products computed; kept by CTRL.RESET, zeroed by device reset |
 
 Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k, u32 flags, u64 seq, u8 rsvd[16]`.
 - A: M rows × (K/32) blocks; B: N columns × (K/32) blocks; each block is a 32-byte slot (16 bytes of elements in the
@@ -68,9 +74,17 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
   DMA-reads the descriptor and checks M/N/K (error 1). Next it DMA-reads all of A and B; any failed read or
   address overflow, including one in the C range, gives error 2. Finally it computes C into a host buffer with
   the backend. C is not written yet.
+- **RTL backend thread.** With `backend=rtl` the compute runs on a worker thread ("mxcore-rtl"), off the BQL:
+  the Verilated model costs about 0.9 µs per block, so a 256×256×4096 GEMM (8.4M blocks) takes seconds of
+  real time and must not freeze the guest's MMIO. The thread hands the result back through a bottom half.
+  A generation counter, bumped by CTRL.RESET and device reset, discards results of cancelled work; the
+  thread also stops early once its work is stale. If the model stops making progress
+  (`mxdot_rtl_dot_n` returns -1), the device reports error 5. PROGRESS advances while the thread computes,
+  which lets the driver tell slow from hung.
 - **Timing.** Completion fires on `QEMU_CLOCK_VIRTUAL` after `1 µs + M·N·(K/32)·2 ns + x-fault-delay-ms`. A
   256×256×4096 GEMM therefore takes about 17 ms of virtual time, and the guest always sees completion as
-  asynchronous.
+  asynchronous. With the RTL backend, completion comes at the later of that time and the moment the worker
+  thread finishes.
 - **Completion.** The device DMA-writes C; a failed write gives error 2. It then advances HEAD modulo RING_SIZE,
   sets COMPLETED_SEQ to the descriptor's `seq`, sets IRQ_STATUS.DONE, and fires MSI-X vector 0 if IRQ_MASK.DONE
   is set and `x-fault-drop-irq` is off. After that it schedules the BH for the next descriptor.
@@ -93,7 +107,9 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 
 ## Tests
 
-`scripts/run-qtests.sh` runs `tests/qtest/mxcore-accel-test` in the devbox. It has six cases:
+`scripts/run-qtests.sh` runs `tests/qtest/mxcore-accel-test` in the devbox. With
+`MXCORE_QTEST_BACKEND=rtl` it uses the RTL backend: `wait_seq` then also waits up to 10 s in real time, and
+`fault_hooks` is skipped because it relies on exact virtual-clock timing. It has six cases:
 
 - `ids_and_defaults`
 - `single_gemm`

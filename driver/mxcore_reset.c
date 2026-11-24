@@ -7,6 +7,8 @@
  *
  *  1. Lost interrupt: if the device did finish the job (COMPLETED_SEQ moved, but no MSI arrived), retire
  *     what it finished and report "no hang". The results are valid; nothing is reset.
+ *  1b. Slow device: if PROGRESS (blocks computed) moved since the job was submitted or last extended,
+ *     report "no hang" so the job gets another period (at most MXCORE_MAX_EXTENSIONS times).
  *  2. Otherwise pause the scheduler's work queue, mask and drain the IRQ, CTRL.RESET the device, retire whatever had
  *     finished before the reset (COMPLETED_SEQ survives it), and fail the job at the ring head — the
  *     guilty one — with -ETIMEDOUT (or -EIO after a device error).
@@ -76,6 +78,23 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 		}
 		drm_dev_exit(idx);
 		return DRM_GPU_SCHED_STAT_NO_HANG;
+	}
+
+	/*
+	 * Slow, not hung: a slow backend (backend=rtl, a cycle-level model of the RTL) can take seconds
+	 * for a large GEMM. If PROGRESS moved since run_job or the last extension, the device is still
+	 * working through the ring; give the job another timeout period, up to MXCORE_MAX_EXTENSIONS.
+	 */
+	if (!READ_ONCE(mx->hw_err) && job->extensions < MXCORE_MAX_EXTENSIONS) {
+		u32 progress = mx_rd(mx, MXCORE_PROGRESS);
+
+		if (progress != job->progress) {
+			job->progress = progress;
+			job->extensions++;
+			atomic_inc(&mx->extensions);
+			drm_dev_exit(idx);
+			return DRM_GPU_SCHED_STAT_NO_HANG;
+		}
 	}
 
 	/*

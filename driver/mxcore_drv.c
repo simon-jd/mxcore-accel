@@ -60,6 +60,7 @@ static const struct {
 	{ "DONE_SEQ_HI", MXCORE_DONE_SEQ_HI },
 	{ "ERROR_CODE", MXCORE_ERROR_CODE },
 	{ "BACKEND", MXCORE_BACKEND },
+	{ "PROGRESS", MXCORE_PROGRESS },
 };
 
 static int mxcore_regs_show(struct seq_file *m, void *unused)
@@ -81,6 +82,7 @@ static int mxcore_regs_show(struct seq_file *m, void *unused)
 	seq_printf(m, "%-16s %d\n", "resets", atomic_read(&mx->resets));
 	seq_printf(m, "%-16s %d\n", "timeouts", atomic_read(&mx->timeouts));
 	seq_printf(m, "%-16s %d\n", "lost_irqs", atomic_read(&mx->lost_irqs));
+	seq_printf(m, "%-16s %d\n", "extensions", atomic_read(&mx->extensions));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mxcore_regs);

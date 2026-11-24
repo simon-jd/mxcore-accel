@@ -5,7 +5,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJ="$(dirname "$HERE")"
 ROOT="$(dirname "$PROJ")"            # ~/Desktop/hw-portfolio
-IMAGE="${MXCORE_DEVBOX_IMAGE:-mxcore-accel-devbox:1}"
+IMAGE="${MXCORE_DEVBOX_IMAGE:-mxcore-accel-devbox:2}"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker build -t "$IMAGE" "$HERE" >&2

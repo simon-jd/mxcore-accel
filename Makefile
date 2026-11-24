@@ -3,22 +3,30 @@ CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wextra -Werror -std=c11
 HOSTB := build/host
 
-.PHONY: host-test clean-host
+.PHONY: host-test rtl-test clean-host
 host-test: $(HOSTB)/test_mxdot_ref $(HOSTB)/mxdot_tool
 	$(HOSTB)/test_mxdot_ref
 	$(HOSTB)/mxdot_tool tests/host/sample.vec
+
+# The RTL backend against our sample vectors and every H1 vector line (build it first: rtl-backend/build.sh).
+RTL_LIB := build/rtl-backend/libmxdot_rtl.so
+rtl-test: $(HOSTB)/mxdot_tool $(RTL_LIB)
+	$(HOSTB)/mxdot_tool --rtl $(RTL_LIB) tests/host/sample.vec ../mxcore/vectors/*.vec
 
 $(HOSTB)/test_mxdot_ref: tests/host/test_mxdot_ref.c qemu-device/mxdot_ref.c qemu-device/mxdot_ref.h
 	@mkdir -p $(HOSTB)
 	$(CC) $(CFLAGS) -Iqemu-device -o $@ tests/host/test_mxdot_ref.c qemu-device/mxdot_ref.c -lm
 
-$(HOSTB)/mxdot_tool: tests/host/mxdot_tool.c qemu-device/mxdot_ref.c qemu-device/mxdot_ref.h
+$(HOSTB)/mxdot_tool: tests/host/mxdot_tool.c qemu-device/mxdot_ref.c qemu-device/mxdot_ref.h rtl-backend/mxdot_rtl.h
 	@mkdir -p $(HOSTB)
-	$(CC) $(CFLAGS) -Iqemu-device -o $@ tests/host/mxdot_tool.c qemu-device/mxdot_ref.c
+	$(CC) $(CFLAGS) -Iqemu-device -o $@ tests/host/mxdot_tool.c qemu-device/mxdot_ref.c -ldl
 
 $(HOSTB)/libmxdot_ref.so: qemu-device/mxdot_ref.c qemu-device/mxdot_ref.h tests/host/mxgemm_ref.c
 	@mkdir -p $(HOSTB)
 	$(CC) $(CFLAGS) -fPIC -shared -o $@ qemu-device/mxdot_ref.c tests/host/mxgemm_ref.c
+
+$(RTL_LIB): rtl-backend/build.sh rtl-backend/mxdot_rtl.cpp rtl-backend/mxdot_rtl.h docs/versions.md
+	rtl-backend/build.sh
 
 clean-host:
 	rm -rf $(HOSTB)

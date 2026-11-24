@@ -170,6 +170,7 @@ static struct dma_fence *mxcore_run_job(struct drm_sched_job *sched_job)
 	spin_unlock_irq(&mx->job_lock);
 
 	mxcore_ring_push(mx, job);
+	job->progress = mx_rd(mx, MXCORE_PROGRESS);	/* baseline for mxcore_timedout_job */
 	mutex_unlock(&mx->ring_lock);
 	drm_dev_exit(idx);
 

@@ -1,7 +1,8 @@
 From 41438dc6392ffa71d62acac5eb2a80df581f9d99 Mon Sep 17 00:00:00 2001
 From: simon-jd <simon-jd@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 11:43:04 -0800
-Subject: [PATCH] hw/misc: add mxcore-accel MXFP4 GEMM accelerator and qtest
+Subject: [PATCH 1/2] hw/misc: add mxcore-accel MXFP4 GEMM accelerator and
+ qtest
 
 ---
  hw/misc/Kconfig                 |   5 +

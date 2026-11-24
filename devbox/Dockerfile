@@ -5,5 +5,5 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential flex bison bc libelf-dev libssl-dev libglib2.0-dev libpixman-1-dev \
         meson ninja-build python3 python3-venv git curl ca-certificates cpio kmod busybox-static \
-        dwarves pkg-config xz-utils zstd file procps rsync \
+        dwarves pkg-config xz-utils zstd file procps rsync verilator \
     && rm -rf /var/lib/apt/lists/*

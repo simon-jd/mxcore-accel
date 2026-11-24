@@ -14,6 +14,11 @@ does this:
 1. **Lost interrupt.** If `COMPLETED_SEQ` already covers the job and the device reports no error, the device did the
    work and only the MSI went missing. The handler retires the finished jobs, increments `lost_irqs` and returns
    `NO_HANG`. Nothing is reset.
+   - *Slow, not hung* (added in Task 8 for the RTL backend). If the `PROGRESS` register (blocks computed) moved
+     since `run_job`, or since the last extension, the handler returns `NO_HANG`. The job gets another period,
+     at most `MXCORE_MAX_EXTENSIONS` (120) times, about 60 s, and debugfs counts these as `extensions`.
+     PROGRESS is device-wide, so a job queued behind others can get one extension for its predecessors' work.
+     A truly hung job is still reset one period later.
 2. **Hang or device error.** The IRQ thread calls `drm_sched_fault` when it sees ERROR, so this path starts right away
    in that case. The handler then:
    - pauses the scheduler work queue;

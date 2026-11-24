@@ -26,6 +26,7 @@
 #define MXCORE_DONE_SEQ_HI	0x030
 #define MXCORE_ERROR_CODE	0x034
 #define MXCORE_BACKEND		0x038
+#define MXCORE_PROGRESS		0x03C	/* free-running count of block dot products computed */
 
 #define MXCORE_CTRL_ENABLE	BIT(0)
 #define MXCORE_CTRL_RESET	BIT(1)

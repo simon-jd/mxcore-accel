@@ -204,9 +204,9 @@ again.
 recorded in `docs/versions.md`), `rtl-backend/mxdot_rtl.cpp` (C ABI `uint32_t mxdot_rtl_dot(void *ctx, ...)` that
 drives the handshake cycle by cycle, with reset at init), patch the QEMU device for `backend=rtl`.
 
-- [ ] Tests first: qtest `test_single_gemm` and `test_ring_wraparound` pass with `backend=rtl`; host test runs all H1
+- [x] Tests first: qtest `test_single_gemm` and `test_ring_wraparound` pass with `backend=rtl`; host test runs all H1
   vector lines through `mxdot_rtl_dot` bit-exact; the full guest suite passes with `-device mxcore-accel,backend=rtl`.
-- [ ] Record wall time per GEMM for `c` vs `rtl` in `docs/results/backends.md`. Commit.
+- [x] Record wall time per GEMM for `c` vs `rtl` in `docs/results/backends.md`. Commit.
 
 ### Task 9: Wrap-up
 

@@ -1,0 +1,494 @@
+From fd3577d57b78dba2f2cc77d96299fdd3b6079c07 Mon Sep 17 00:00:00 2001
+From: simon-jd <276495489+simon-jd@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 12:25:12 -0800
+Subject: [PATCH 2/2] mxcore-accel: threaded RTL backend and PROGRESS register
+
+---
+ hw/misc/mxcore_accel.c          | 260 +++++++++++++++++++++++++++++---
+ hw/misc/mxcore_accel_backend.h  |  10 ++
+ tests/qtest/mxcore-accel-test.c |  33 +++-
+ 3 files changed, 281 insertions(+), 22 deletions(-)
+
+diff --git a/hw/misc/mxcore_accel.c b/hw/misc/mxcore_accel.c
+index 1ecd46b..842cb6f 100644
+--- a/hw/misc/mxcore_accel.c
++++ b/hw/misc/mxcore_accel.c
+@@ -6,9 +6,17 @@
+  * sums them in K order with binary32 round-to-nearest-even, and writes C by DMA once the
+  * modelled execution time (on the virtual clock) has elapsed. One MSI-X vector.
+  *
++ * Backends: "c" (the C reference, computed inline) and "rtl" (H1's mx_dot RTL compiled by
++ * Verilator, loaded from a shared library; computed on a worker thread so a slow simulation
++ * does not hold the BQL, and the guest keeps running and can see PROGRESS advance).
++ *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include <gmodule.h>
++#include "qemu/atomic.h"
++#include "qemu/thread.h"
++#include "qemu/queue.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
+@@ -49,6 +57,7 @@ enum {
+     R_DONE_SEQ_HI     = 0x030,
+     R_ERROR_CODE      = 0x034,
+     R_BACKEND         = 0x038,
++    R_PROGRESS        = 0x03C,
+ };
+ 
+ #define CTRL_ENABLE     BIT(0)
+@@ -64,6 +73,7 @@ enum {
+     ERR_BAD_SIZE = 1,
+     ERR_DMA = 2,
+     ERR_RING = 4,
++    ERR_BACKEND = 5,
+ };
+ 
+ #define DESC_SIZE       64
+@@ -74,6 +84,18 @@ enum {
+ #define MX_NS_PER_BLOCK 2           /* modelled cost per block dot product */
+ #define MX_NS_FIXED     1000        /* modelled fixed cost per descriptor */
+ 
++/* One descriptor's computation, handed to the backend (inline or on the worker thread). */
++typedef struct MxWork {
++    MxcoreState *s;
++    uint8_t *a, *b;
++    uint32_t *c;
++    uint32_t m, n, kb;
++    uint64_t c_addr, seq;
++    uint64_t gen;               /* s->gen when started; a reset in between makes the result stale */
++    bool failed;                /* the backend stopped making progress */
++    QSIMPLEQ_ENTRY(MxWork) next;
++} MxWork;
++
+ struct MxcoreState {
+     PCIDevice pdev;
+     MemoryRegion mmio;
+@@ -81,8 +103,23 @@ struct MxcoreState {
+     QEMUTimer *timer;
+ 
+     char *backend_name;
++    char *rtl_lib;
+     MxBackend backend;
+     uint32_t backend_id;
++    GModule *rtl_module;
++    void (*rtl_free)(void *ctx);
++
++    /* worker thread (threaded backends) */
++    QemuThread thread;
++    QemuMutex lock;             /* protects pending, finished, quit */
++    QemuCond cond;
++    MxWork *pending;
++    QSIMPLEQ_HEAD(, MxWork) finished;
++    bool quit;
++    QEMUBH *done_bh;
++    uint64_t gen;               /* bumped when in-flight work is dropped (atomic: read by the worker) */
++    uint32_t progress;          /* block dot products computed, free running (atomic) */
++    int64_t start_ns;
+ 
+     /* registers */
+     uint32_t ctrl;
+@@ -123,8 +160,26 @@ static void mx_raise(MxcoreState *s, uint32_t bits)
+     }
+ }
+ 
++static void mx_work_free(MxWork *w)
++{
++    g_free(w->a);
++    g_free(w->b);
++    g_free(w->c);
++    g_free(w);
++}
++
+ static void mx_drop_work(MxcoreState *s)
+ {
++    /* Anything still being computed is stale from now on; the worker notices and stops early. */
++    qatomic_inc(&s->gen);
++    if (s->backend.threaded) {
++        qemu_mutex_lock(&s->lock);
++        if (s->pending) {
++            mx_work_free(s->pending);
++            s->pending = NULL;
++        }
++        qemu_mutex_unlock(&s->lock);
++    }
+     timer_del(s->timer);
+     g_free(s->cbuf);
+     s->cbuf = NULL;
+@@ -156,6 +211,9 @@ static bool mx_dma_read(MxcoreState *s, uint64_t addr, void *buf, uint64_t len)
+     return pci_dma_read(&s->pdev, addr, buf, len) == MEMTX_OK;
+ }
+ 
++static void mx_compute(MxWork *w);
++static void mx_computed(MxcoreState *s, MxWork *w);
++
+ /* Start the descriptor at HEAD: fetch, validate, read operands and compute C. */
+ static void mx_start(MxcoreState *s)
+ {
+@@ -189,27 +247,120 @@ static void mx_start(MxcoreState *s)
+         return;
+     }
+ 
+-    uint32_t *c = g_new(uint32_t, (size_t)m * n);
+-    for (uint32_t i = 0; i < m; i++) {
+-        for (uint32_t j = 0; j < n; j++) {
+-            const uint8_t *ab = a + (uint64_t)i * kb * BLOCK_SLOT;
+-            const uint8_t *bb = b + (uint64_t)j * kb * BLOCK_SLOT;
++    MxWork *w = g_new0(MxWork, 1);
++    *w = (MxWork) {
++        .s = s, .a = g_steal_pointer(&a), .b = g_steal_pointer(&b),
++        .c = g_new(uint32_t, (size_t)m * n), .m = m, .n = n, .kb = kb,
++        .c_addr = c_addr, .seq = seq, .gen = qatomic_read(&s->gen),
++    };
++    s->busy = true;
++    s->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (s->backend.threaded) {
++        qemu_mutex_lock(&s->lock);
++        assert(!s->pending);
++        s->pending = w;
++        qemu_cond_signal(&s->cond);
++        qemu_mutex_unlock(&s->lock);
++        return;
++    }
++    mx_compute(w);
++    mx_computed(s, w);
++}
++
++/* Compute C for w with the backend. Runs inline (BQL) or on the worker thread (no BQL). */
++static void mx_compute(MxWork *w)
++{
++    MxcoreState *s = w->s;
++    const MxBackend *be = &s->backend;
++    uint32_t dots[MX_MAX_K / 32];
++
++    for (uint32_t i = 0; i < w->m; i++) {
++        for (uint32_t j = 0; j < w->n; j++) {
++            const uint8_t *ab = w->a + (uint64_t)i * w->kb * BLOCK_SLOT;
++            const uint8_t *bb = w->b + (uint64_t)j * w->kb * BLOCK_SLOT;
+             uint32_t acc = 0;   /* +0.0 */
+-            for (uint32_t q = 0; q < kb; q++, ab += BLOCK_SLOT, bb += BLOCK_SLOT) {
+-                acc = fp32_add_rne(acc, s->backend.dot(s->backend.opaque, ab, ab[16], bb, bb[16]));
++            if (be->dot_n) {
++                if (be->dot_n(be->opaque, w->kb, ab, BLOCK_SLOT, bb, BLOCK_SLOT, dots)) {
++                    w->failed = true;
++                    return;
++                }
++            } else {
++                for (uint32_t q = 0; q < w->kb; q++) {
++                    dots[q] = be->dot(be->opaque, ab + q * BLOCK_SLOT, ab[q * BLOCK_SLOT + 16],
++                                      bb + q * BLOCK_SLOT, bb[q * BLOCK_SLOT + 16]);
++                }
+             }
+-            c[(size_t)i * n + j] = cpu_to_le32(acc);
++            for (uint32_t q = 0; q < w->kb; q++) {
++                acc = fp32_add_rne(acc, dots[q]);
++            }
++            w->c[(size_t)i * w->n + j] = cpu_to_le32(acc);
++            qatomic_add(&s->progress, w->kb);
++        }
++        if (qatomic_read(&s->gen) != w->gen) {
++            return;             /* dropped by a reset or an error: stop early, the result is discarded */
+         }
+     }
++}
+ 
+-    s->cbuf = c;
+-    s->cbytes = (size_t)m * n * 4;
+-    s->c_addr = c_addr;
+-    s->cur_seq = seq;
+-    s->busy = true;
+-    int64_t cost = MX_NS_FIXED + (int64_t)m * n * kb * MX_NS_PER_BLOCK +
++/* w has been computed (BQL held): start the modelled execution time, then mx_finish writes C. */
++static void mx_computed(MxcoreState *s, MxWork *w)
++{
++    if (w->gen != qatomic_read(&s->gen)) {
++        mx_work_free(w);        /* stale */
++        return;
++    }
++    if (w->failed) {
++        mx_work_free(w);
++        mx_set_error(s, ERR_BACKEND);
++        return;
++    }
++    s->cbuf = g_steal_pointer(&w->c);
++    s->cbytes = (size_t)w->m * w->n * 4;
++    s->c_addr = w->c_addr;
++    s->cur_seq = w->seq;
++    int64_t cost = MX_NS_FIXED + (int64_t)w->m * w->n * w->kb * MX_NS_PER_BLOCK +
+                    (int64_t)s->fault_delay_ms * SCALE_MS;
+-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + cost);
++    mx_work_free(w);
++    timer_mod(s->timer, MAX(s->start_ns + cost, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
++}
++
++static void *mx_worker(void *opaque)
++{
++    MxcoreState *s = opaque;
++
++    qemu_mutex_lock(&s->lock);
++    for (;;) {
++        while (!s->pending && !s->quit) {
++            qemu_cond_wait(&s->cond, &s->lock);
++        }
++        if (s->quit) {
++            break;
++        }
++        MxWork *w = s->pending;
++        s->pending = NULL;
++        qemu_mutex_unlock(&s->lock);
++        mx_compute(w);
++        qemu_mutex_lock(&s->lock);
++        QSIMPLEQ_INSERT_TAIL(&s->finished, w, next);
++        qemu_bh_schedule(s->done_bh);
++    }
++    qemu_mutex_unlock(&s->lock);
++    return NULL;
++}
++
++static void mx_done_bh(void *opaque)
++{
++    MxcoreState *s = opaque;
++    QSIMPLEQ_HEAD(, MxWork) list = QSIMPLEQ_HEAD_INITIALIZER(list);
++
++    qemu_mutex_lock(&s->lock);
++    QSIMPLEQ_CONCAT(&list, &s->finished);
++    qemu_mutex_unlock(&s->lock);
++    while (!QSIMPLEQ_EMPTY(&list)) {
++        MxWork *w = QSIMPLEQ_FIRST(&list);
++        QSIMPLEQ_REMOVE_HEAD(&list, next);
++        mx_computed(s, w);
++    }
+ }
+ 
+ static void mx_finish(MxcoreState *s)
+@@ -298,6 +449,7 @@ static uint64_t mx_read(void *opaque, hwaddr addr, unsigned size)
+     case R_DONE_SEQ_HI:   return (uint32_t)(s->completed_seq >> 32);
+     case R_ERROR_CODE:    return s->error_code;
+     case R_BACKEND:       return s->backend_id;
++    case R_PROGRESS:      return qatomic_read(&s->progress);
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "mxcore-accel: read of unknown register 0x%" HWADDR_PRIx "\n", addr);
+         return 0;
+@@ -383,6 +535,49 @@ static void mx_set_stall(Object *obj, bool v, Error **errp)
+     }
+ }
+ 
++/*
++ * backend=rtl: load the Verilated mx_dot library (property rtl-lib, else $MXCORE_RTL_LIB) and
++ * make a model instance. The library is C++ but exports a C ABI, so QEMU stays a C program.
++ */
++static bool mx_rtl_open(MxcoreState *s, Error **errp)
++{
++    const char *path = s->rtl_lib ? s->rtl_lib : g_getenv("MXCORE_RTL_LIB");
++    int (*abi)(void);
++    void *(*mk)(void);
++    gpointer dot, dot_n, fr;
++
++    if (!path || !*path) {
++        error_setg(errp, "mxcore-accel: backend=rtl needs rtl-lib=PATH or $MXCORE_RTL_LIB");
++        return false;
++    }
++    s->rtl_module = g_module_open(path, G_MODULE_BIND_LOCAL);
++    if (!s->rtl_module) {
++        error_setg(errp, "mxcore-accel: cannot load %s: %s", path, g_module_error());
++        return false;
++    }
++    if (!g_module_symbol(s->rtl_module, "mxdot_rtl_abi", (gpointer *)&abi) ||
++        !g_module_symbol(s->rtl_module, "mxdot_rtl_new", (gpointer *)&mk) ||
++        !g_module_symbol(s->rtl_module, "mxdot_rtl_dot", &dot) ||
++        !g_module_symbol(s->rtl_module, "mxdot_rtl_dot_n", &dot_n) ||
++        !g_module_symbol(s->rtl_module, "mxdot_rtl_free", &fr) || abi() != MXDOT_RTL_ABI) {
++        error_setg(errp, "mxcore-accel: %s is not an mxdot_rtl library of ABI %d", path, MXDOT_RTL_ABI);
++        goto fail;
++    }
++    s->backend = (MxBackend) { .name = "rtl", .dot = dot, .dot_n = dot_n, .threaded = true };
++    s->backend.opaque = mk();
++    if (!s->backend.opaque) {
++        error_setg(errp, "mxcore-accel: mxdot_rtl_new failed");
++        goto fail;
++    }
++    s->rtl_free = fr;
++    s->backend_id = 1;
++    return true;
++fail:
++    g_module_close(s->rtl_module);
++    s->rtl_module = NULL;
++    return false;
++}
++
+ static void mx_realize(PCIDevice *pdev, Error **errp)
+ {
+     MxcoreState *s = MXCORE_ACCEL(pdev);
+@@ -391,8 +586,9 @@ static void mx_realize(PCIDevice *pdev, Error **errp)
+         s->backend = (MxBackend) { .name = "c", .dot = mx_c_dot, .opaque = NULL };
+         s->backend_id = 0;
+     } else if (!strcmp(s->backend_name, "rtl")) {
+-        error_setg(errp, "mxcore-accel: backend=rtl is not available in this build");
+-        return;
++        if (!mx_rtl_open(s, errp)) {
++            return;
++        }
+     } else {
+         error_setg(errp, "mxcore-accel: unknown backend '%s' (use c or rtl)", s->backend_name);
+         return;
+@@ -411,6 +607,13 @@ static void mx_realize(PCIDevice *pdev, Error **errp)
+ 
+     s->bh = qemu_bh_new_guarded(mx_bh, s, &DEVICE(pdev)->mem_reentrancy_guard);
+     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mx_timer_cb, s);
++    if (s->backend.threaded) {
++        qemu_mutex_init(&s->lock);
++        qemu_cond_init(&s->cond);
++        QSIMPLEQ_INIT(&s->finished);
++        s->done_bh = qemu_bh_new_guarded(mx_done_bh, s, &DEVICE(pdev)->mem_reentrancy_guard);
++        qemu_thread_create(&s->thread, "mxcore-rtl", mx_worker, s, QEMU_THREAD_JOINABLE);
++    }
+ }
+ 
+ static void mx_exit(PCIDevice *pdev)
+@@ -418,6 +621,27 @@ static void mx_exit(PCIDevice *pdev)
+     MxcoreState *s = MXCORE_ACCEL(pdev);
+ 
+     mx_drop_work(s);
++    if (s->backend.threaded) {
++        qemu_mutex_lock(&s->lock);
++        s->quit = true;
++        qemu_cond_signal(&s->cond);
++        qemu_mutex_unlock(&s->lock);
++        qemu_thread_join(&s->thread);
++        while (!QSIMPLEQ_EMPTY(&s->finished)) {
++            MxWork *w = QSIMPLEQ_FIRST(&s->finished);
++            QSIMPLEQ_REMOVE_HEAD(&s->finished, next);
++            mx_work_free(w);
++        }
++        qemu_bh_delete(s->done_bh);
++        s->done_bh = NULL;
++        qemu_cond_destroy(&s->cond);
++        qemu_mutex_destroy(&s->lock);
++    }
++    if (s->rtl_module) {
++        s->rtl_free(s->backend.opaque);
++        g_module_close(s->rtl_module);
++        s->rtl_module = NULL;
++    }
+     timer_free(s->timer);
+     qemu_bh_delete(s->bh);
+     s->bh = NULL;
+@@ -435,6 +659,7 @@ static void mx_reset(DeviceState *dev)
+     s->ring_base = 0;
+     s->ring_size = 0;
+     s->completed_seq = 0;
++    qatomic_set(&s->progress, 0);   /* a stale worker may still add the row it was on */
+ }
+ 
+ static void mx_instance_init(Object *obj)
+@@ -448,6 +673,7 @@ static void mx_instance_init(Object *obj)
+ 
+ static const Property mx_props[] = {
+     DEFINE_PROP_STRING("backend", MxcoreState, backend_name),
++    DEFINE_PROP_STRING("rtl-lib", MxcoreState, rtl_lib),
+ };
+ 
+ static const VMStateDescription vmstate_mx = {
+diff --git a/hw/misc/mxcore_accel_backend.h b/hw/misc/mxcore_accel_backend.h
+index d57c3af..a069990 100644
+--- a/hw/misc/mxcore_accel_backend.h
++++ b/hw/misc/mxcore_accel_backend.h
+@@ -13,7 +13,17 @@
+ typedef struct MxBackend {
+     const char *name;
+     uint32_t (*dot)(void *opaque, const uint8_t a[16], uint8_t sa, const uint8_t b[16], uint8_t sb);
++    /*
++     * Optional: n blocks at a + i * a_stride / b + i * b_stride, scale at byte 16 of each
++     * slot, results in order. Returns 0, or -1 if the backend stopped making progress.
++     */
++    int (*dot_n)(void *opaque, size_t n, const uint8_t *a, size_t a_stride,
++                 const uint8_t *b, size_t b_stride, uint32_t *out);
+     void *opaque;
++    bool threaded;              /* slow: compute on the device's worker thread, off the BQL */
+ } MxBackend;
+ 
++/* C ABI of the RTL backend library (mxcore-accel rtl-backend/mxdot_rtl.h). */
++#define MXDOT_RTL_ABI 1
++
+ #endif
+diff --git a/tests/qtest/mxcore-accel-test.c b/tests/qtest/mxcore-accel-test.c
+index 33d054e..a026f53 100644
+--- a/tests/qtest/mxcore-accel-test.c
++++ b/tests/qtest/mxcore-accel-test.c
+@@ -26,6 +26,7 @@
+ #define MX_DONE_SEQ_HI     0x030
+ #define MX_ERROR_CODE      0x034
+ #define MX_BACKEND         0x038
++#define MX_PROGRESS        0x03C
+ 
+ #define CTRL_ENABLE  1u
+ #define CTRL_RESET   2u
+@@ -51,9 +52,17 @@ typedef struct Mx {
+     QPCIBar bar;
+ } Mx;
+ 
++/* MXCORE_QTEST_BACKEND=rtl: run with the RTL backend (library from $MXCORE_RTL_LIB, inherited by QEMU). */
++static bool backend_rtl(void)
++{
++    const char *b = getenv("MXCORE_QTEST_BACKEND");
++    return b && !strcmp(b, "rtl");
++}
++
+ static void mx_start(Mx *m, const char *extra)
+ {
+-    m->qts = qtest_initf("-machine q35 -device mxcore-accel,id=mx,addr=04.0 %s", extra ? extra : "");
++    m->qts = qtest_initf("-machine q35 -device mxcore-accel,id=mx,addr=04.0%s %s",
++                         backend_rtl() ? ",backend=rtl" : "", extra ? extra : "");
+     m->bus = qpci_new_pc(m->qts, NULL);
+     m->dev = qpci_device_find(m->bus, QPCI_DEVFN(4, 0));
+     g_assert(m->dev);
+@@ -127,14 +136,24 @@ static void put_desc(Mx *m, uint32_t idx, uint64_t a, uint64_t b, uint64_t c,
+     qtest_memwrite(m->qts, RING_GPA + idx * 64ull, d, 64);
+ }
+ 
+-/* Step the virtual clock until COMPLETED_SEQ reaches seq (or give up). */
++/*
++ * Step the virtual clock until COMPLETED_SEQ reaches seq (or give up). The RTL backend computes
++ * on a worker thread in real time, so with it keep stepping (and sleeping) for up to 10 s of
++ * real time after max_ns of virtual time.
++ */
+ static bool wait_seq(Mx *m, uint64_t seq, int64_t max_ns)
+ {
+-    for (int64_t t = 0; t <= max_ns; t += 100000) {
++    int64_t real_end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
++
++    for (int64_t t = 0; t <= max_ns || (backend_rtl() && g_get_monotonic_time() < real_end);
++         t += 100000) {
+         if (done_seq(m) >= seq) {
+             return true;
+         }
+         qtest_clock_step(m->qts, 100000);
++        if (t > max_ns) {
++            g_usleep(1000);
++        }
+     }
+     return done_seq(m) >= seq;
+ }
+@@ -225,7 +244,8 @@ static void test_ids_and_defaults(void)
+     g_assert_cmphex(qpci_config_readw(m.dev, PCI_DEVICE_ID), ==, 0x11f7);
+     g_assert_cmphex(rd(&m, MX_ID), ==, 0x4D584331);
+     g_assert_cmphex(rd(&m, MX_VERSION), ==, 0x00010000);
+-    g_assert_cmphex(rd(&m, MX_BACKEND), ==, 0);
++    g_assert_cmphex(rd(&m, MX_BACKEND), ==, backend_rtl() ? 1 : 0);
++    g_assert_cmphex(rd(&m, MX_PROGRESS), ==, 0);
+     g_assert_cmphex(rd(&m, MX_IRQ_MASK), ==, 0);
+     g_assert_cmphex(rd(&m, MX_CTRL), ==, 0);
+     g_assert_cmphex(rd(&m, MX_STATUS), ==, 0);
+@@ -456,6 +476,9 @@ int main(int argc, char **argv)
+     qtest_add_func("/mxcore-accel/ring_wraparound", test_ring_wraparound);
+     qtest_add_func("/mxcore-accel/bad_descriptor", test_bad_descriptor);
+     qtest_add_func("/mxcore-accel/reset_clears", test_reset_clears);
+-    qtest_add_func("/mxcore-accel/fault_hooks", test_fault_hooks);
++    /* Exact virtual-clock timing; with the RTL worker thread, completion also depends on real time. */
++    if (!backend_rtl()) {
++        qtest_add_func("/mxcore-accel/fault_hooks", test_fault_hooks);
++    }
+     return g_test_run();
+ }
