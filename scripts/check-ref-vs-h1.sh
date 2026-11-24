@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Run every line of H1's vector files (../mxcore/vectors/*.vec, read-only) through mxdot_ref; require exact equality.
+# Run every line of H1's vector files, at the H1 commit pinned in docs/versions.md, through mxdot_ref;
+# require exact equality. H1's repository is read through git only (scripts/h1-vectors.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 make -s build/host/mxdot_tool
-shopt -s nullglob
-vecs=(../mxcore/vectors/*.vec)
-if [ ${#vecs[@]} -eq 0 ]; then
-    echo "check-ref-vs-h1: no H1 vectors yet (../mxcore/vectors/*.vec); checked 0"
-    exit 0
-fi
-echo "check-ref-vs-h1: ${#vecs[@]} file(s), H1 commit $(git -C ../mxcore rev-parse --short HEAD 2>/dev/null || echo unknown)"
+mapfile -t vecs < <(scripts/h1-vectors.sh)
+echo "check-ref-vs-h1: ${#vecs[@]} file(s), H1 commit $(cut -c1-7 build/h1/commit)"
 build/host/mxdot_tool "${vecs[@]}"

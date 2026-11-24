@@ -213,4 +213,4 @@ drives the handshake cycle by cycle, with reset at init), patch the QEMU device 
 **Files:** `README.md` (first screen: what it is, numbers, ours vs reused), `docs/review/final.md` (one page),
 `STATUS.md` → `STATE: DONE`.
 
-- [ ] Clean rebuild from scratch in the devbox; host tests, qtests and the guest suite pass; commit.
+- [x] Clean rebuild from scratch in the devbox; host tests, qtests and the guest suite pass; commit.

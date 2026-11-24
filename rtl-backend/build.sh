@@ -19,10 +19,15 @@ else
 fi
 echo "$COMMIT" > "$OUT/h1-commit"
 
-verilator --cc --build -j "$(nproc)" -O3 --x-assign fast --x-initial fast --noassert \
-    -Wno-fatal -GARCH=1 --top-module mx_dot --prefix Vmx_dot \
-    -CFLAGS "-fPIC" -MAKEFLAGS "OPT_FAST=-O3 OPT_SLOW=-O2 OPT_GLOBAL=-O2" -Mdir "$OUT/obj" "$OUT/src/mx_dot.sv" > "$OUT/verilator.log" 2>&1 ||
-    { tail -n 30 "$OUT/verilator.log" >&2; exit 1; }
+# Generate, then compile with make: Verilator 5.020's own --build -j aborts on a fresh tree
+# ("attempted to destroy locked Thread Pool").
+{
+    verilator --cc -O3 --x-assign fast --x-initial fast --noassert \
+        -Wno-fatal -GARCH=1 --top-module mx_dot --prefix Vmx_dot \
+        -CFLAGS "-fPIC" -Mdir "$OUT/obj" "$OUT/src/mx_dot.sv" &&
+    make -C "$OUT/obj" -f Vmx_dot.mk -j "$(nproc)" OPT_FAST=-O3 OPT_SLOW=-O2 OPT_GLOBAL=-O2 \
+        Vmx_dot__ALL.a libverilated.a
+} > "$OUT/verilator.log" 2>&1 || { tail -n 30 "$OUT/verilator.log" >&2; exit 1; }
 
 VROOT="$(verilator --getenv VERILATOR_ROOT)"
 g++ -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra -Werror \

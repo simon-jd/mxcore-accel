@@ -8,10 +8,10 @@ host-test: $(HOSTB)/test_mxdot_ref $(HOSTB)/mxdot_tool
 	$(HOSTB)/test_mxdot_ref
 	$(HOSTB)/mxdot_tool tests/host/sample.vec
 
-# The RTL backend against our sample vectors and every H1 vector line (build it first: rtl-backend/build.sh).
+# The RTL backend against our sample vectors and every H1 vector line at the pinned H1 commit.
 RTL_LIB := build/rtl-backend/libmxdot_rtl.so
 rtl-test: $(HOSTB)/mxdot_tool $(RTL_LIB)
-	$(HOSTB)/mxdot_tool --rtl $(RTL_LIB) tests/host/sample.vec ../mxcore/vectors/*.vec
+	$(HOSTB)/mxdot_tool --rtl $(RTL_LIB) tests/host/sample.vec $$(scripts/h1-vectors.sh)
 
 $(HOSTB)/test_mxdot_ref: tests/host/test_mxdot_ref.c qemu-device/mxdot_ref.c qemu-device/mxdot_ref.h
 	@mkdir -p $(HOSTB)
