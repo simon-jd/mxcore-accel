@@ -76,7 +76,11 @@ static int mxcore_regs_show(struct seq_file *m, void *unused)
 	seq_printf(m, "%-16s %d\n", "bos", atomic_read(&mx->bo_count));
 	seq_printf(m, "%-16s %d\n", "jobs", atomic_read(&mx->job_count));
 	seq_printf(m, "%-16s %u\n", "inflight", READ_ONCE(mx->inflight_cnt));
-	seq_printf(m, "%-16s %llu\n", "seq", READ_ONCE(mx->seq));
+	seq_printf(m, "%-16s %llu\n", "seq", READ_ONCE(mx->user_seq));
+	seq_printf(m, "%-16s %llu\n", "hw_seq", READ_ONCE(mx->hw_seq));
+	seq_printf(m, "%-16s %d\n", "resets", atomic_read(&mx->resets));
+	seq_printf(m, "%-16s %d\n", "timeouts", atomic_read(&mx->timeouts));
+	seq_printf(m, "%-16s %d\n", "lost_irqs", atomic_read(&mx->lost_irqs));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mxcore_regs);
@@ -84,10 +88,15 @@ DEFINE_SHOW_ATTRIBUTE(mxcore_regs);
 static int mxcore_open(struct drm_device *drm, struct drm_file *file)
 {
 	struct mxcore_file *mf = kzalloc(sizeof(*mf), GFP_KERNEL);
+	int ret;
 
 	if (!mf)
 		return -ENOMEM;
-	xa_init(&mf->fences);
+	ret = mxcore_file_init(to_mxcore(drm), mf);
+	if (ret) {
+		kfree(mf);
+		return ret;
+	}
 	file->driver_priv = mf;
 	return 0;
 }
@@ -96,7 +105,7 @@ static void mxcore_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct mxcore_file *mf = file->driver_priv;
 
-	/* Queued jobs keep their own buffer references; only this file's fence handles go. */
+	/* Jobs on the ring keep their own buffer references; this file's entity and fence handles go. */
 	mxcore_file_fini(mf);
 	kfree(mf);
 }
@@ -136,7 +145,9 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return PTR_ERR(mx);
 	mx->pdev = pdev;
 	pci_set_drvdata(pdev, mx);
-	mxcore_job_init(mx);
+	ret = mxcore_job_init(mx);
+	if (ret)
+		return ret;
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
@@ -169,8 +180,9 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 					DRIVER_NAME, mx);
 	if (ret)
 		return ret;
+	mx->irq = irq;
 
-	mxcore_job_hw_start(mx);
+	mxcore_hw_start(mx);
 
 	ret = drm_dev_register(&mx->drm, 0);
 	if (ret) {
@@ -191,9 +203,13 @@ static void mxcore_remove(struct pci_dev *pdev)
 	struct mxcore_dev *mx = pci_get_drvdata(pdev);
 
 	debugfs_remove_recursive(mx->debugfs);
-	drm_dev_unplug(&mx->drm);		/* new ioctls fail with -ENODEV from here on */
-	mxcore_job_cancel_all(mx, -ENODEV);	/* stops the device, fails and unpins queued jobs */
-	/* devres frees the IRQ (synchronizing the thread), the ring and the BAR mapping after this */
+	/* New ioctls fail with -ENODEV from here on; run_job and the timeout handler bail out. */
+	drm_dev_unplug(&mx->drm);
+	mxcore_job_cancel_all(mx, -ENODEV);	/* stops the device, fails the jobs on the ring */
+	/*
+	 * devres frees the IRQ (synchronizing the thread), the ring and the BAR mapping after this; the
+	 * scheduler is finalised when the last open file goes (drmm action, mxcore_job_init()).
+	 */
 }
 
 static const struct pci_device_id mxcore_pci_ids[] = {

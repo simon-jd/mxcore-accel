@@ -185,14 +185,14 @@ uint8_t sa, const uint8_t b[16], uint8_t sb); void *opaque; } MxBackend;` Device
 `tests/guest/test_faults.sh` + helpers, `scripts/qmp.py` (host side, sets fault hooks while the guest test runs, via a
 control channel on a second serial port), `docs/results/faults.md`.
 
-- [ ] Tests first: `test_lost_irq` (drop-irq hook → job times out at the module param `job_timeout_ms` (default 500),
+- [x] Tests first: `test_lost_irq` (drop-irq hook → job times out at the module param `job_timeout_ms` (default 500),
   device reset, next jobs pass); `test_reset_while_waiting` (stall + two processes waiting → both get `-EIO` or
   complete after reset, none hang past 2 s); `test_kill_inflight` (kill -9 a process with 8 jobs queued; others
   continue; no leak in kmemleak; no KASAN); `test_stress_mixed` (60 s of random submits/kills/fault toggles, then all
   invariants hold).
-- [ ] Implement: `drm_sched` entity per file, `run_job` writes descriptors, `timedout_job` resets via CTRL.RESET and
+- [x] Implement: `drm_sched` entity per file, `run_job` writes descriptors, `timedout_job` resets via CTRL.RESET and
   rebuilds the ring, guilty job gets `-ETIMEDOUT`, innocents resubmitted.
-- [ ] Run the whole guest suite on the KASAN+lockdep kernel and once on the KCSAN kernel; record results. Commit.
+- [x] Run the whole guest suite on the KASAN+lockdep kernel and once on the KCSAN kernel; record results. Commit.
 
 ### Task 8: RTL backend from H1 (phase 3, gated)
 

@@ -6,3 +6,7 @@ test_multi_process.sh
 test_bad_sizes.sh
 test_close_bo_queued.sh
 test_wait_timeout.sh
+test_lost_irq.sh
+test_reset_while_waiting.sh
+test_kill_inflight.sh
+test_stress_mixed.sh

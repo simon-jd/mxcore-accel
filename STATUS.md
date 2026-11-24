@@ -1,3 +1,3 @@
 STATE: RUNNING
-Task 7: drm_sched timeouts, reset and crash cleanup
-Note: Task 6 done (phase 1); 7/7 guest tests pass under KASAN+lockdep+kmemleak, see docs/review/phase1.md.
+Task 8: compare the C reference with H1 (gated on ../mxcore PHASE1: DONE)
+Note: Task 7 done; 11/11 guest tests pass on KASAN+lockdep+kmemleak and on KCSAN, see docs/results/faults.md.

@@ -7,11 +7,11 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
-#include <linux/wait.h>
 #include <linux/xarray.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_gem_dma_helper.h>
+#include <drm/gpu_scheduler.h>
 
 #include "mxcore_hw.h"
 
@@ -21,25 +21,38 @@ struct mxcore_dev {
 	struct drm_device drm;
 	struct pci_dev *pdev;
 	void __iomem *mmio;
+	int irq;
 
-	/* Descriptor ring (coherent DMA) and submission state, under submit_lock. */
+	/*
+	 * One drm_sched instance feeds the single hardware ring; each open file is an entity. Its credit
+	 * limit is RING_ENTRIES - 1 (one job = one descriptor), so run_job never finds the ring full.
+	 */
+	struct drm_gpu_scheduler sched;
+	struct drm_gpu_scheduler *scheds[1];
+	struct mutex submit_lock;	/* job arm + push + user seq, so seqs follow push order */
+	u64 user_seq;			/* last seq returned by SUBMIT; READ_ONCE outside submit_lock */
+
+	/* Descriptor ring (coherent DMA): written by run_job and by reset replay, under ring_lock. */
 	struct mxcore_desc *ring;
 	dma_addr_t ring_dma;
-	struct mutex submit_lock;
+	struct mutex ring_lock;
 	u32 tail;
-	u64 seq;			/* last seq handed out; READ_ONCE outside submit_lock */
+	u64 hw_seq;			/* last seq written to a descriptor */
 	u64 fence_context;
 
-	/* Jobs the device owns, oldest first; job_lock is also the fence lock. */
+	/* Jobs on the ring, oldest first; job_lock is also the hardware fences' lock. */
 	spinlock_t job_lock;
 	struct list_head inflight;
 	u32 inflight_cnt;
-	wait_queue_head_t ring_wq;	/* ring space freed */
+	u32 hw_err;			/* ERROR_CODE latched by the IRQ thread, consumed by the reset */
 
 	struct dentry *debugfs;
 	atomic_t irq_count;
 	atomic_t bo_count;
-	atomic_t job_count;		/* job objects alive (fence not yet released) */
+	atomic_t job_count;		/* job objects alive (submitted, not yet freed) */
+	atomic_t resets;
+	atomic_t timeouts;
+	atomic_t lost_irqs;
 };
 
 static inline struct mxcore_dev *to_mxcore(struct drm_device *drm)
@@ -59,12 +72,28 @@ static inline void mx_wr(struct mxcore_dev *mx, u32 reg, u32 val)
 
 /* Per open file. */
 struct mxcore_file {
-	struct xarray fences;		/* seq -> struct dma_fence * of this file's jobs */
+	struct drm_sched_entity entity;
+	struct xarray fences;		/* user seq -> scheduler "finished" fence of this file's jobs */
 };
 
 struct mxcore_bo {
 	struct drm_gem_dma_object dma;	/* must stay first: the DMA helper kfree()s it */
 };
+
+struct mxcore_job {
+	struct drm_sched_job base;
+	struct mxcore_dev *mx;
+	struct drm_gem_object *bo[3];	/* A, B, C; held until free_job */
+	struct mxcore_desc desc;	/* ready at submit; seq filled in by run_job, reused by replay */
+	struct dma_fence *hw_fence;	/* allocated at submit, initialised by run_job */
+	bool hw_fence_live;		/* dma_fence_init() done: release with put, else kfree */
+	struct list_head node;		/* mx->inflight, under job_lock */
+};
+
+static inline struct mxcore_job *to_mxcore_job(struct drm_sched_job *j)
+{
+	return container_of(j, struct mxcore_job, base);
+}
 
 /* mxcore_gem.c */
 struct drm_gem_object *mxcore_gem_create_object(struct drm_device *drm, size_t size);
@@ -72,12 +101,21 @@ int mxcore_bo_create_ioctl(struct drm_device *drm, void *data, struct drm_file *
 int mxcore_bo_mmap_offset_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* mxcore_job.c */
-void mxcore_job_init(struct mxcore_dev *mx);
-void mxcore_job_hw_start(struct mxcore_dev *mx);
+int mxcore_job_init(struct mxcore_dev *mx);
+void mxcore_ring_push(struct mxcore_dev *mx, struct mxcore_job *job);
+void mxcore_signal_jobs(struct list_head *list, int error);
+u32 mxcore_retire_done(struct mxcore_dev *mx);
+void mxcore_fail_inflight(struct mxcore_dev *mx, int error);
 void mxcore_job_irq(struct mxcore_dev *mx, u32 irq_status);
-void mxcore_job_cancel_all(struct mxcore_dev *mx, int error);
+int mxcore_file_init(struct mxcore_dev *mx, struct mxcore_file *mf);
 void mxcore_file_fini(struct mxcore_file *mf);
 int mxcore_submit_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int mxcore_wait_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+
+/* mxcore_reset.c */
+enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *sched_job);
+void mxcore_cancel_job(struct drm_sched_job *sched_job);
+void mxcore_hw_start(struct mxcore_dev *mx);
+void mxcore_job_cancel_all(struct mxcore_dev *mx, int error);
 
 #endif

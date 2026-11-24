@@ -15,18 +15,22 @@ frags=(guest/kconfig.fragment)
 "$SRC"/scripts/kconfig/merge_config.sh -m -O "$OUT" "$OUT/.config" "${frags[@]}" >/dev/null
 make -s -C "$SRC" O="$PWD/$OUT" olddefconfig
 
-# Every requested option must have survived olddefconfig.
-fail=0
+# Every requested option must have survived olddefconfig (a later fragment overrides an earlier one).
+declare -A want
 for f in "${frags[@]}"; do
     while IFS= read -r line; do
         case "$line" in ''|'#'*) continue ;; esac
-        key="${line%%=*}"; val="${line#*=}"
-        if [ "$val" = n ]; then
-            grep -q "^$key=" "$OUT/.config" && { echo "config: $key should be off" >&2; fail=1; }
-        else
-            grep -qx "$line" "$OUT/.config" || { echo "config: $line not set (got: $(grep "^$key=\|$key is not set" "$OUT/.config"))" >&2; fail=1; }
-        fi
+        want["${line%%=*}"]="$line"
     done < "$f"
+done
+fail=0
+for key in "${!want[@]}"; do
+    line="${want[$key]}"; val="${line#*=}"
+    if [ "$val" = n ]; then
+        grep -q "^$key=" "$OUT/.config" && { echo "config: $key should be off" >&2; fail=1; }
+    else
+        grep -qx "$line" "$OUT/.config" || { echo "config: $line not set (got: $(grep "^$key=\|$key is not set" "$OUT/.config"))" >&2; fail=1; }
+    fi
 done
 [ $fail = 0 ] || exit 1
 

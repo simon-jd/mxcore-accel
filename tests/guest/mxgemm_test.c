@@ -7,11 +7,16 @@
  *   mxgemm_test bad                every invalid submit -> -EINVAL and no device activity
  *   mxgemm_test close_queued       close + unmap every BO while the job is queued; job still completes
  *   mxgemm_test wait_timeout       WAIT 10 ms on a stalled device -> -ETIMEDOUT, then recovers
+ *   mxgemm_test lost_irq           completion IRQ dropped -> job recovered by the timeout handler, no reset
+ *   mxgemm_test reset_waiting      stalled device, two waiting processes -> reset, nobody hangs past 2 s
+ *   mxgemm_test kill_inflight      SIGKILL a process with 8 jobs on the ring; others unaffected, all freed
+ *   mxgemm_test stress SECONDS     random submits / kills / fault toggles, then every invariant holds
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "drm.h"
@@ -391,10 +397,390 @@ static void test_wait_timeout(void)
     close(fd);
 }
 
+/* ---- fault tests (Task 7) ---- */
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+/* One GEMM's buffers: A and B filled from a case, @nc C buffers. */
+#define MAX_C 8
+struct gemm {
+    const struct mxcase *cs;
+    struct bo a, b, c[MAX_C];
+    int nc;
+};
+
+static void gemm_new(int fd, const struct mxcase *cs, int nc, struct gemm *g)
+{
+    g->cs = cs;
+    g->nc = nc;
+    g->a = bo_new(fd, cs->a_len);
+    g->b = bo_new(fd, cs->b_len);
+    memcpy(g->a.map, cs->a, cs->a_len);
+    memcpy(g->b.map, cs->b, cs->b_len);
+    for (int i = 0; i < nc; i++) {
+        g->c[i] = bo_new(fd, cs->c_len);
+        memset(g->c[i].map, 0xA5, cs->c_len);
+    }
+}
+
+static uint64_t gemm_submit(int fd, struct gemm *g, int i)
+{
+    return submit(fd, &g->a, &g->b, &g->c[i], g->cs->m, g->cs->n, g->cs->k);
+}
+
+static void gemm_close(int fd, struct gemm *g)
+{
+    bo_close(fd, &g->a);
+    bo_close(fd, &g->b);
+    for (int i = 0; i < g->nc; i++)
+        bo_close(fd, &g->c[i]);
+}
+
+/* Poll a debugfs counter until it reaches @want or @ms pass; returns its last value. */
+static uint64_t reg_wait(const char *name, uint64_t want, int ms)
+{
+    uint64_t v = reg(name);
+    for (int i = 0; i < ms / 10 && v != want; i++) {
+        usleep(10000);
+        v = reg(name);
+    }
+    return v;
+}
+
+/* Every job and buffer is gone once nothing is queued: the end state each fault test must reach. */
+static void expect_quiescent(const char *what, uint64_t bos0)
+{
+    uint64_t jobs = reg_wait("jobs", 0, 5000), bos = reg_wait("bos", bos0, 5000);
+    uint64_t inflight = reg("inflight");
+    if (jobs || inflight || bos != bos0)
+        die("%s: not quiescent: jobs %" PRIu64 " inflight %" PRIu64 " bos %" PRIu64 " (want 0/0/%" PRIu64 ")",
+            what, jobs, inflight, bos, bos0);
+}
+
+static void test_lost_irq(void)
+{
+    int fd = open_node();
+    struct mxcase cs;
+    struct gemm g;
+    load_case("small", &cs);
+    gemm_new(fd, &cs, 5, &g);
+    uint64_t lost0 = reg("lost_irqs"), resets0 = reg("resets");
+
+    hostctl("qom-set x-fault-drop-irq true");
+    double t0 = now_ms();
+    uint64_t seq = gemm_submit(fd, &g, 0);
+    int st = wait_seq(fd, seq, 3LL * 1000 * 1000 * 1000);
+    double dt = now_ms() - t0;
+    hostctl("qom-set x-fault-drop-irq false");
+    if (st)
+        die("job with a dropped IRQ: status %d, want 0 (the device did finish it)", st);
+    if (dt < 300 || dt > 2000)
+        die("job with a dropped IRQ finished after %.0f ms, want about job_timeout_ms (500)", dt);
+    check_c(&cs, g.c[0].map, "lost_irq");
+    if (reg("lost_irqs") != lost0 + 1 || reg("resets") != resets0)
+        die("lost_irqs %" PRIu64 " resets %" PRIu64 ", want %" PRIu64 " and %" PRIu64, reg("lost_irqs"),
+            reg("resets"), lost0 + 1, resets0);
+
+    t0 = now_ms();
+    uint64_t seqs[4];
+    for (int i = 0; i < 4; i++)
+        seqs[i] = gemm_submit(fd, &g, i + 1);
+    for (int i = 0; i < 4; i++)
+        if ((st = wait_seq(fd, seqs[i], 3LL * 1000 * 1000 * 1000)))
+            die("job after recovery: status %d", st);
+    double dt2 = now_ms() - t0;
+    if (dt2 > 250)
+        die("4 jobs after recovery took %.0f ms; IRQs not back?", dt2);
+    for (int i = 1; i < 5; i++)
+        check_c(&cs, g.c[i].map, "lost_irq after");
+    printf("lost_irq: recovered after %.0f ms without a reset, next 4 jobs in %.0f ms\n", dt, dt2);
+    gemm_close(fd, &g);
+    close(fd);
+}
+
+/* Child: one job, wait forever; exit code encodes the status (0 ok, 1 -EIO, 2 -ETIMEDOUT). */
+static void reset_waiter(const struct mxcase *cs)
+{
+    int fd = open_node();
+    struct gemm g;
+    alarm(10);      /* a hang kills us with SIGALRM, which the parent reports */
+    gemm_new(fd, cs, 1, &g);
+    double t0 = now_ms();
+    uint64_t seq = gemm_submit(fd, &g, 0);
+    int st = wait_seq(fd, seq, -1);
+    double dt = now_ms() - t0;
+    if (dt > 2000)
+        die("waited %.0f ms (status %d), limit 2000", dt, st);
+    if (st == 0)
+        check_c(cs, g.c[0].map, "reset_waiting");
+    printf("reset_waiting: pid %d status %d after %.0f ms\n", getpid(), st, dt);
+    gemm_close(fd, &g);
+    close(fd);
+    exit(st == 0 ? 0 : st == -EIO ? 1 : st == -ETIMEDOUT ? 2 : 10);
+}
+
+static void test_reset_waiting(void)
+{
+    struct mxcase cs;
+    load_case("small", &cs);
+    uint64_t bos0 = reg("bos"), resets0 = reg("resets");
+
+    hostctl("qom-set x-fault-stall true");
+    pid_t pids[2];
+    for (int i = 0; i < 2; i++) {
+        if ((pids[i] = fork()) < 0)
+            die("fork");
+        if (!pids[i])
+            reset_waiter(&cs);
+    }
+    /* The stalled job times out and the device is reset; un-stall so the replayed job can finish. */
+    uint64_t r = reg_wait("resets", resets0 + 1, 3000);
+    hostctl("qom-set x-fault-stall false");
+    if (r < resets0 + 1)
+        die("no reset within 3 s of a stall (resets %" PRIu64 ")", r);
+
+    int ok = 0, timedout = 0, eio = 0;
+    for (int i = 0; i < 2; i++) {
+        int ws;
+        if (waitpid(pids[i], &ws, 0) < 0 || !WIFEXITED(ws))
+            die("waiter %d did not exit normally (hung or crashed)", i);
+        switch (WEXITSTATUS(ws)) {
+        case 0: ok++; break;
+        case 1: eio++; break;
+        case 2: timedout++; break;
+        default: die("waiter %d: unexpected exit %d", i, WEXITSTATUS(ws));
+        }
+    }
+    if (!timedout)
+        die("no job reported -ETIMEDOUT after a stall");
+    expect_quiescent("reset_waiting", bos0);
+    printf("reset_waiting: %d ok, %d -ETIMEDOUT, %d -EIO, resets %" PRIu64 " -> %" PRIu64 "\n", ok, timedout,
+           eio, resets0, reg("resets"));
+}
+
+#define KILL_JOBS 8
+
+static void kill_victim(const struct mxcase *cs, int ready_fd)
+{
+    int fd = open_node();
+    struct gemm g;
+    gemm_new(fd, cs, KILL_JOBS, &g);
+    for (int i = 0; i < KILL_JOBS; i++)
+        gemm_submit(fd, &g, i);
+    if (write(ready_fd, "x", 1) != 1)
+        die("pipe write");
+    for (;;)
+        pause();
+}
+
+static void kill_bystander(const struct mxcase *cs)
+{
+    int fd = open_node();
+    struct gemm g;
+    uint64_t seq[4];
+    gemm_new(fd, cs, 4, &g);
+    for (int i = 0; i < 4; i++)
+        seq[i] = gemm_submit(fd, &g, i);
+    for (int i = 0; i < 4; i++) {
+        int st = wait_seq(fd, seq[i], 10LL * 1000 * 1000 * 1000);
+        if (st)
+            die("bystander job %d: status %d", i, st);
+        check_c(cs, g.c[i].map, "bystander");
+    }
+    gemm_close(fd, &g);
+    close(fd);
+    exit(0);
+}
+
+static void test_kill_inflight(void)
+{
+    struct mxcase cs;
+    load_case("small", &cs);
+    uint64_t bos0 = reg("bos"), done0 = reg("DONE_SEQ_LO");
+    int p[2];
+    char c;
+
+    hostctl("qom-set x-fault-delay-ms 40");     /* 8 jobs keep the device busy for ~320 ms */
+    if (pipe(p))
+        die("pipe");
+    pid_t victim = fork();
+    if (victim < 0)
+        die("fork");
+    if (!victim)
+        kill_victim(&cs, p[1]);
+    if (read(p[0], &c, 1) != 1)
+        die("victim did not get its jobs queued");
+    uint64_t inflight = reg("inflight");
+    pid_t by = fork();
+    if (by < 0)
+        die("fork");
+    if (!by)
+        kill_bystander(&cs);
+    kill(victim, SIGKILL);
+    int ws;
+    if (waitpid(victim, &ws, 0) < 0 || !WIFSIGNALED(ws))
+        die("victim not killed");
+    if (waitpid(by, &ws, 0) < 0 || !WIFEXITED(ws) || WEXITSTATUS(ws))
+        die("bystander failed after the kill");
+    hostctl("qom-set x-fault-delay-ms 0");
+    expect_quiescent("kill_inflight", bos0);
+    printf("kill_inflight: killed with %" PRIu64 " jobs on the ring, bystander ok, device completed %" PRIu64
+           " descriptors, everything freed\n", inflight, reg("DONE_SEQ_LO") - done0);
+}
+
+/* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */
+#define ST_WORKERS 4
+#define ST_CASES 5
+static const char *st_case_names[ST_CASES] = { "small", "mp0", "mp1", "mp2", "mp3" };
+static struct mxcase st_cases[ST_CASES];
+
+struct st_stats {
+    uint64_t ok, eio, etimedout, abandoned;
+};
+
+static void stress_worker(unsigned seed, struct st_stats *st)
+{
+    int fd = open_node();
+    for (;;) {
+        alarm(20);  /* a hang kills us with SIGALRM, which the parent reports */
+        const struct mxcase *cs = &st_cases[rand_r(&seed) % ST_CASES];
+        int nj = 1 + rand_r(&seed) % MAX_C;
+        struct gemm g;
+        uint64_t seq[MAX_C];
+        gemm_new(fd, cs, nj, &g);
+        for (int i = 0; i < nj; i++)
+            seq[i] = gemm_submit(fd, &g, i);
+        if (rand_r(&seed) % 8 == 0) {
+            /* Walk away: close every handle and the file with the jobs still queued. */
+            gemm_close(fd, &g);
+            close(fd);
+            __atomic_add_fetch(&st->abandoned, nj, __ATOMIC_RELAXED);
+            fd = open_node();
+            continue;
+        }
+        for (int i = 0; i < nj; i++) {
+            int s = wait_seq(fd, seq[i], -1);
+            if (s == 0) {
+                check_c(cs, g.c[i].map, "stress");
+                __atomic_add_fetch(&st->ok, 1, __ATOMIC_RELAXED);
+            } else if (s == -EIO) {
+                __atomic_add_fetch(&st->eio, 1, __ATOMIC_RELAXED);
+            } else if (s == -ETIMEDOUT) {
+                __atomic_add_fetch(&st->etimedout, 1, __ATOMIC_RELAXED);
+            } else {
+                die("stress: unexpected job status %d", s);
+            }
+        }
+        gemm_close(fd, &g);
+    }
+}
+
+static pid_t stress_spawn(unsigned seed, struct st_stats *st)
+{
+    pid_t p = fork();
+    if (p < 0)
+        die("fork");
+    if (!p)
+        stress_worker(seed, st);
+    return p;
+}
+
+/* Reap a worker the parent killed; anything else (assertion failure, SIGALRM hang) fails the test. */
+static void stress_reap(pid_t p)
+{
+    int ws;
+    if (waitpid(p, &ws, 0) < 0)
+        die("waitpid");
+    if (!(WIFSIGNALED(ws) && WTERMSIG(ws) == SIGKILL))
+        die("worker %d ended on its own (exit %d, signal %d)", p, WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+            WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+}
+
+static void test_stress(int seconds)
+{
+    for (int i = 0; i < ST_CASES; i++)
+        load_case(st_case_names[i], &st_cases[i]);
+    struct st_stats *st = mmap(NULL, sizeof(*st), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (st == MAP_FAILED)
+        die("mmap");
+    memset(st, 0, sizeof(*st));
+    uint64_t bos0 = reg("bos"), resets0 = reg("resets"), lost0 = reg("lost_irqs");
+    unsigned seed = 12345;
+    pid_t w[ST_WORKERS];
+    int kills = 0, stalls = 0, drops = 0, delays = 0;
+
+    for (int i = 0; i < ST_WORKERS; i++)
+        w[i] = stress_spawn(rand_r(&seed), st);
+    double end = now_ms() + seconds * 1e3;
+    char req[64];
+    while (now_ms() < end) {
+        usleep(100000 + rand_r(&seed) % 200000);
+        int i;
+        switch (rand_r(&seed) % 4) {
+        case 0:
+            i = rand_r(&seed) % ST_WORKERS;
+            kill(w[i], SIGKILL);
+            stress_reap(w[i]);
+            w[i] = stress_spawn(rand_r(&seed), st);
+            kills++;
+            break;
+        case 1:
+            hostctl("qom-set x-fault-stall true");
+            usleep(100000 + rand_r(&seed) % 600000);
+            hostctl("qom-set x-fault-stall false");
+            stalls++;
+            break;
+        case 2:
+            hostctl("qom-set x-fault-drop-irq true");
+            usleep(200000 + rand_r(&seed) % 600000);
+            hostctl("qom-set x-fault-drop-irq false");
+            drops++;
+            break;
+        case 3:
+            snprintf(req, sizeof(req), "qom-set x-fault-delay-ms %u", rand_r(&seed) % 20);
+            hostctl(req);
+            delays++;
+            break;
+        }
+    }
+    hostctl("qom-set x-fault-delay-ms 0");
+    for (int i = 0; i < ST_WORKERS; i++) {
+        kill(w[i], SIGKILL);
+        stress_reap(w[i]);
+    }
+    expect_quiescent("stress", bos0);
+    if (reg("STATUS") != 0 || reg("ERROR_CODE") != 0)
+        die("device not idle after stress: STATUS 0x%" PRIx64 " ERROR_CODE %" PRIu64, reg("STATUS"),
+            reg("ERROR_CODE"));
+    if (!st->ok)
+        die("stress: no job completed");
+    printf("stress: %ds, %" PRIu64 " ok, %" PRIu64 " -ETIMEDOUT, %" PRIu64 " -EIO, %" PRIu64 " abandoned; "
+           "%d kills, %d stalls, %d irq drops, %d delay changes; resets +%" PRIu64 ", lost irqs +%" PRIu64 "\n",
+           seconds, st->ok, st->etimedout, st->eio, st->abandoned, kills, stalls, drops, delays,
+           reg("resets") - resets0, reg("lost_irqs") - lost0);
+
+    /* And the device still computes correctly. */
+    int fd = open_node();
+    run_one(fd, "max");
+    close(fd);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "stress")) {
+        test_name = argv[1];
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        test_stress(atoi(argv[2]));
+        return 0;
+    }
     if (argc != 2)
-        die("usage: mxgemm_test small|max|multi|bad|close_queued|wait_timeout");
+        die("usage: mxgemm_test small|max|multi|bad|close_queued|wait_timeout|lost_irq|reset_waiting|"
+            "kill_inflight|stress SECONDS");
     test_name = argv[1];
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "small") || !strcmp(argv[1], "max")) {
@@ -409,6 +795,12 @@ int main(int argc, char **argv)
         test_close_queued();
     } else if (!strcmp(argv[1], "wait_timeout")) {
         test_wait_timeout();
+    } else if (!strcmp(argv[1], "lost_irq")) {
+        test_lost_irq();
+    } else if (!strcmp(argv[1], "reset_waiting")) {
+        test_reset_waiting();
+    } else if (!strcmp(argv[1], "kill_inflight")) {
+        test_kill_inflight();
     } else {
         die("unknown test %s", argv[1]);
     }

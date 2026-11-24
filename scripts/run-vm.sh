@@ -54,7 +54,18 @@ kill "$bridge" 2>/dev/null
 wait "$bridge" 2>/dev/null
 set -e
 
-splat="$(grep -E 'BUG:|KASAN:|WARNING:|possible recursive locking|Kernel panic|KCSAN:|kmemleak: [0-9]+ new suspected' "$SERIAL" | head -5 || true)"
+splat="$(grep -E 'BUG:|KASAN:|WARNING:|possible recursive locking|Kernel panic|kmemleak: [0-9]+ new suspected' "$SERIAL" | grep -v 'BUG: KCSAN:' | head -5 || true)"
+# KCSAN also reports long-known benign races in unrelated core code (n_tty, ...). Fail only on reports
+# whose stacks touch our driver or the DRM / dma-fence / scheduler code it uses; list the others.
+kcsan="$(awk '/BUG: KCSAN:/ { inrep = 1; hdr = $0; ours = 0 }
+              inrep && /mxcore|drm_|dma_fence|dma_resv|drm_sched/ { ours = 1 }
+              inrep && /Reported by Kernel Concurrency Sanitizer/ { print (ours ? "OURS " : "other ") hdr; inrep = 0 }' "$SERIAL")"
+if [ -n "$kcsan" ]; then
+    echo "run-vm: KCSAN reports:"; echo "$kcsan"
+    ours="$(echo "$kcsan" | grep '^OURS' | head -5 || true)"
+    if [ -n "$ours" ]; then splat="$splat${splat:+
+}$ours"; fi
+fi
 if [ $qrc -eq 124 ]; then echo "run-vm: timeout"; fi
 if [ -n "$splat" ]; then
     echo "run-vm: kernel splat:"; echo "$splat"; exit 1
