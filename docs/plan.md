@@ -126,12 +126,12 @@ Device node: `/dev/accel/accel<N>` via `DRIVER_COMPUTE_ACCEL`.
 **Interfaces (Produces):** `uint32_t mxdot_ref(const uint8_t a[16], uint8_t a_scale, const uint8_t b[16],
 uint8_t b_scale);` exactly per the contract; `uint32_t fp32_add_rne(uint32_t x, uint32_t y);` for the K-order sum.
 
-- [ ] Tests first (`make host-test`): the contract's cases computed by hand: S=5 with scales 127/127 → `0x3FA00000`;
+- [x] Tests first (`make host-test`): the contract's cases computed by hand: S=5 with scales 127/127 → `0x3FA00000`;
   NaN scale on A, on B → `0x7FC00000`; cancellation → `0x00000000`; all code 7 with scales 0xFE/0xFE → `0x7F800000`
   and negated → `0xFF800000`; a subnormal tie in each direction; a round-to-signed-zero case; `fp32_add_rne` on
   normal, subnormal and Inf inputs.
-- [ ] Implement with integer arithmetic only (no host float).
-- [ ] `scripts/check-ref-vs-h1.sh`: if `../mxcore/vectors/*.vec` exist, run every line through `mxdot_ref` and
+- [x] Implement with integer arithmetic only (no host float).
+- [x] `scripts/check-ref-vs-h1.sh`: if `../mxcore/vectors/*.vec` exist, run every line through `mxdot_ref` and
   require exact equality; print the count checked. Not a gate yet. Commit.
 
 ### Task 4: QEMU device with the C backend (phase 0)
