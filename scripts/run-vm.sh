@@ -4,7 +4,11 @@
 # Exit 0 only if out/serial.log has "MXCORE-TEST: PASS" and no kernel splat.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/run-vm.sh "$@"; fi
+# MXCORE_DEVICE overrides the accelerator -device string (default mxcore-accel,id=mx).
+if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then
+    MXCORE_DEVBOX_ARGS="-e MXCORE_DEVICE=${MXCORE_DEVICE:-mxcore-accel,id=mx} -e MXCORE_VM_TIMEOUT=${MXCORE_VM_TIMEOUT:-300}" \
+        exec devbox/run.sh scripts/run-vm.sh "$@"
+fi
 
 FLAVOR=kasan
 TESTS=""
@@ -36,6 +40,7 @@ timeout "${MXCORE_VM_TIMEOUT:-300}" "$QEMU" -machine q35 -accel kvm -cpu host -s
     -nographic -no-reboot -monitor none \
     -kernel "$KERNEL" -initrd "$INITRD" -append "$APPEND" \
     -serial "file:$SERIAL" -qmp "unix:$QMP,server=on,wait=off" \
+    -device "${MXCORE_DEVICE:-mxcore-accel,id=mx}" \
     "${QARGS[@]}"
 qrc=$?
 set -e

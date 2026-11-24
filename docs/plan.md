@@ -157,10 +157,10 @@ uint8_t sa, const uint8_t b[16], uint8_t sb); void *opaque; } MxBackend;` Device
 **Files:** Create `driver/mxcore_drv.c`, `driver/mxcore_hw.h` (register offsets from this plan), `driver/Kbuild`,
 `driver/Makefile` (out-of-tree against `third_party/linux` build dir), `tests/guest/test_probe.sh`.
 
-- [ ] Guest test first: module loads; `/dev/accel/accel0` exists; debugfs file `mxcore/regs` shows ID `0x4d584331`;
+- [x] Guest test first: module loads; `/dev/accel/accel0` exists; debugfs file `mxcore/regs` shows ID `0x4d584331`;
   unload is clean (no KASAN/lockdep splat in `out/serial.log` — `run-vm.sh` fails on any `BUG:`, `KASAN:`,
   `WARNING:` or `possible recursive locking`).
-- [ ] Implement probe/remove, BAR map, MSI-X with a threaded handler that reads/clears IRQ_STATUS, ring allocation
+- [x] Implement probe/remove, BAR map, MSI-X with a threaded handler that reads/clears IRQ_STATUS, ring allocation
   (coherent DMA), `drm_dev` with `DRIVER_COMPUTE_ACCEL`. Commit.
 
 ### Task 6: GEM buffers, submit and wait (phase 1)

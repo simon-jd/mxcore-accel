@@ -1,0 +1,3 @@
+obj-m := mxcore_accel.o
+mxcore_accel-y := mxcore_drv.o
+ccflags-y += -Werror

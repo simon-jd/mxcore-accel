@@ -1,1 +1,2 @@
 # Guest tests run in order by /tests/run-all.sh
+test_probe.sh
