@@ -1,0 +1,17 @@
+#!/bin/sh
+# Ask the host (scripts/qmp.py serve) to do something to the VM, e.g.
+#   hostctl qom-set x-fault-stall true
+# Prints the reply payload; exit status 0 for "OK ...", 1 otherwise.
+tty=/dev/ttyS1
+stty -F "$tty" raw -echo 2>/dev/null
+exec 4<>"$tty"
+echo "$*" >&4
+if ! read -r -t 10 reply <&4; then
+    echo "hostctl: no reply to '$*'" >&2
+    exit 1
+fi
+reply="$(echo "$reply" | tr -d '\r')"
+case "$reply" in
+    OK*) echo "${reply#OK }"; exit 0 ;;
+    *) echo "hostctl: '$*' -> $reply" >&2; exit 1 ;;
+esac

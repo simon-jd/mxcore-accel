@@ -5,10 +5,10 @@
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
-#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 
 #include <drm/drm_accel.h>
 #include <drm/drm_drv.h>
@@ -16,37 +16,11 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_print.h>
+#include <uapi/drm/mxcore_accel.h>
 
-#include "mxcore_hw.h"
+#include "mxcore_drv.h"
 
 #define DRIVER_NAME	"mxcore_accel"
-
-struct mxcore_dev {
-	struct drm_device drm;
-	struct pci_dev *pdev;
-	void __iomem *mmio;
-
-	struct mxcore_desc *ring;
-	dma_addr_t ring_dma;
-
-	struct dentry *debugfs;
-	atomic_t irq_count;
-};
-
-static inline struct mxcore_dev *to_mxcore(struct drm_device *drm)
-{
-	return container_of(drm, struct mxcore_dev, drm);
-}
-
-static inline u32 mx_rd(struct mxcore_dev *mx, u32 reg)
-{
-	return readl(mx->mmio + reg);
-}
-
-static inline void mx_wr(struct mxcore_dev *mx, u32 reg, u32 val)
-{
-	writel(val, mx->mmio + reg);
-}
 
 static irqreturn_t mxcore_irq(int irq, void *arg)
 {
@@ -60,29 +34,10 @@ static irqreturn_t mxcore_irq_thread(int irq, void *arg)
 
 	if (!st)
 		return IRQ_NONE;
-	mx_wr(mx, MXCORE_IRQ_STATUS, st);
+	mx_wr(mx, MXCORE_IRQ_STATUS, st);	/* ack first: a completion after this raises a new MSI */
 	atomic_inc(&mx->irq_count);
-	if (st & MXCORE_IRQ_ERROR)
-		drm_err(&mx->drm, "device error, code %u\n", mx_rd(mx, MXCORE_ERROR_CODE));
+	mxcore_job_irq(mx, st);
 	return IRQ_HANDLED;
-}
-
-static void mxcore_hw_init(struct mxcore_dev *mx)
-{
-	mx_wr(mx, MXCORE_IRQ_MASK, 0);
-	mx_wr(mx, MXCORE_CTRL, MXCORE_CTRL_RESET);
-	mx_wr(mx, MXCORE_RING_BASE_LO, lower_32_bits(mx->ring_dma));
-	mx_wr(mx, MXCORE_RING_BASE_HI, upper_32_bits(mx->ring_dma));
-	mx_wr(mx, MXCORE_RING_SIZE, MXCORE_RING_ENTRIES);
-	mx_wr(mx, MXCORE_IRQ_STATUS, MXCORE_IRQ_ALL);
-	mx_wr(mx, MXCORE_IRQ_MASK, MXCORE_IRQ_ALL);
-	mx_wr(mx, MXCORE_CTRL, MXCORE_CTRL_ENABLE);
-}
-
-static void mxcore_hw_fini(struct mxcore_dev *mx)
-{
-	mx_wr(mx, MXCORE_IRQ_MASK, 0);
-	mx_wr(mx, MXCORE_CTRL, MXCORE_CTRL_RESET);
 }
 
 /* debugfs: mxcore/regs */
@@ -118,19 +73,55 @@ static int mxcore_regs_show(struct seq_file *m, void *unused)
 		seq_printf(m, "%-16s 0x%08x\n", mxcore_regs[i].name, mx_rd(mx, mxcore_regs[i].off));
 	drm_dev_exit(idx);
 	seq_printf(m, "%-16s %d\n", "irqs", atomic_read(&mx->irq_count));
+	seq_printf(m, "%-16s %d\n", "bos", atomic_read(&mx->bo_count));
+	seq_printf(m, "%-16s %d\n", "jobs", atomic_read(&mx->job_count));
+	seq_printf(m, "%-16s %u\n", "inflight", READ_ONCE(mx->inflight_cnt));
+	seq_printf(m, "%-16s %llu\n", "seq", READ_ONCE(mx->seq));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mxcore_regs);
 
+static int mxcore_open(struct drm_device *drm, struct drm_file *file)
+{
+	struct mxcore_file *mf = kzalloc(sizeof(*mf), GFP_KERNEL);
+
+	if (!mf)
+		return -ENOMEM;
+	xa_init(&mf->fences);
+	file->driver_priv = mf;
+	return 0;
+}
+
+static void mxcore_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	struct mxcore_file *mf = file->driver_priv;
+
+	/* Queued jobs keep their own buffer references; only this file's fence handles go. */
+	mxcore_file_fini(mf);
+	kfree(mf);
+}
+
+static const struct drm_ioctl_desc mxcore_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(MXCORE_BO_CREATE, mxcore_bo_create_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(MXCORE_BO_MMAP_OFFSET, mxcore_bo_mmap_offset_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(MXCORE_SUBMIT, mxcore_submit_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(MXCORE_WAIT, mxcore_wait_ioctl, 0),
+};
+
 DEFINE_DRM_ACCEL_FOPS(mxcore_fops);
 
 static const struct drm_driver mxcore_drm_driver = {
-	.driver_features = DRIVER_COMPUTE_ACCEL,
+	.driver_features = DRIVER_GEM | DRIVER_COMPUTE_ACCEL,
+	.open = mxcore_open,
+	.postclose = mxcore_postclose,
+	.gem_create_object = mxcore_gem_create_object,
+	.ioctls = mxcore_ioctls,
+	.num_ioctls = ARRAY_SIZE(mxcore_ioctls),
 	.fops = &mxcore_fops,
 	.name = DRIVER_NAME,
 	.desc = "MXCore MXFP4 GEMM accelerator",
 	.major = 0,
-	.minor = 1,
+	.minor = 2,
 };
 
 static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -145,6 +136,7 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return PTR_ERR(mx);
 	mx->pdev = pdev;
 	pci_set_drvdata(pdev, mx);
+	mxcore_job_init(mx);
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
@@ -178,11 +170,11 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
-	mxcore_hw_init(mx);
+	mxcore_job_hw_start(mx);
 
 	ret = drm_dev_register(&mx->drm, 0);
 	if (ret) {
-		mxcore_hw_fini(mx);
+		mxcore_job_cancel_all(mx, -ENODEV);
 		return ret;
 	}
 
@@ -199,8 +191,8 @@ static void mxcore_remove(struct pci_dev *pdev)
 	struct mxcore_dev *mx = pci_get_drvdata(pdev);
 
 	debugfs_remove_recursive(mx->debugfs);
-	drm_dev_unplug(&mx->drm);
-	mxcore_hw_fini(mx);
+	drm_dev_unplug(&mx->drm);		/* new ioctls fail with -ENODEV from here on */
+	mxcore_job_cancel_all(mx, -ENODEV);	/* stops the device, fails and unpins queued jobs */
 	/* devres frees the IRQ (synchronizing the thread), the ring and the BAR mapping after this */
 }
 

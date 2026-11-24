@@ -1,3 +1,4 @@
 obj-m := mxcore_accel.o
-mxcore_accel-y := mxcore_drv.o
-ccflags-y += -Werror
+mxcore_accel-y := mxcore_drv.o mxcore_gem.o mxcore_job.o
+# Our uapi header lives in ../include/uapi/drm and includes "drm.h" like the in-tree ones do.
+ccflags-y += -Werror -I$(src)/../include -I$(srctree)/include/uapi/drm

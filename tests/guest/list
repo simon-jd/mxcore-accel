@@ -1,2 +1,8 @@
 # Guest tests run in order by /tests/run-all.sh
 test_probe.sh
+test_gemm_small.sh
+test_gemm_max.sh
+test_multi_process.sh
+test_bad_sizes.sh
+test_close_bo_queued.sh
+test_wait_timeout.sh

@@ -35,14 +35,23 @@ rm -f "$SERIAL" "$QMP"
 APPEND="console=ttyS0 panic=-1 kasan.fault=report loglevel=7 $APPEND_EXTRA"
 [ -n "$TESTS" ] && APPEND="$APPEND MXCORE_TESTS=$TESTS"
 
+# Guest control channel: ttyS1 <-> out/ctl.sock <-> scripts/qmp.py serve <-> QMP (tests/guest/hostctl).
+CTL="${QMP%.sock}-ctl.sock"
+rm -f "$CTL"
+python3 scripts/qmp.py serve "$CTL" "$QMP" > "${SERIAL%.log}-hostctl.log" 2>&1 &
+bridge=$!
+
 set +e
 timeout "${MXCORE_VM_TIMEOUT:-300}" "$QEMU" -machine q35 -accel kvm -cpu host -smp 2 -m 2G \
     -nographic -no-reboot -monitor none \
     -kernel "$KERNEL" -initrd "$INITRD" -append "$APPEND" \
     -serial "file:$SERIAL" -qmp "unix:$QMP,server=on,wait=off" \
+    -chardev "socket,id=ctl,path=$CTL,server=on,wait=off" -device isa-serial,chardev=ctl,index=1 \
     -device "${MXCORE_DEVICE:-mxcore-accel,id=mx}" \
     "${QARGS[@]}"
 qrc=$?
+kill "$bridge" 2>/dev/null
+wait "$bridge" 2>/dev/null
 set -e
 
 splat="$(grep -E 'BUG:|KASAN:|WARNING:|possible recursive locking|Kernel panic|KCSAN:|kmemleak: [0-9]+ new suspected' "$SERIAL" | head -5 || true)"

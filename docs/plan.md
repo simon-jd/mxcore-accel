@@ -169,14 +169,14 @@ uint8_t sa, const uint8_t b[16], uint8_t sb); void *opaque; } MxBackend;` Device
 `tests/guest/mxgemm_test.c`, `scripts/gen-gemm-case.py` (uses `mxdot_ref` via a small shared library), test data under
 `out/cases/`.
 
-- [ ] Guest tests first: `test_gemm_small` (M=N=4, K=64) and `test_gemm_max` (256×256×4096) bit-exact against
+- [x] Guest tests first: `test_gemm_small` (M=N=4, K=64) and `test_gemm_max` (256×256×4096) bit-exact against
   host-generated expected C; `test_multi_process` (4 processes × 16 submits each, all correct, all seqs completed);
   `test_bad_sizes` (each invalid case → `-EINVAL`, no device activity); `test_close_bo_queued` (submit, close all handles
   before WAIT, job completes, no KASAN, memory freed after completion — check with `kmemleak`); `test_wait_timeout`
   (WAIT on a stalled device with 10 ms → `-ETIMEDOUT`, device then recovers after clearing the stall).
-- [ ] Implement ioctls per the uapi above with GEM DMA helpers, per-file BO tables, job objects that hold BO
+- [x] Implement ioctls per the uapi above with GEM DMA helpers, per-file BO tables, job objects that hold BO
   references until completion, a completion path from the IRQ handler that signals per-job fences, WAIT on the fence.
-- [ ] Commit. **Phase 1 done**: write `docs/review/phase1.md` (one page: design, what is ours vs reused — QEMU PCI/DMA
+- [x] Commit. **Phase 1 done**: write `docs/review/phase1.md` (one page: design, what is ours vs reused — QEMU PCI/DMA
   APIs, DRM accel/GEM helpers —, numbers, open questions). This is the minimum resume-ready version; do not stop.
 
 ### Task 7: drm_sched timeouts, reset and crash cleanup (phase 2)
