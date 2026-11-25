@@ -17,13 +17,16 @@ backend for each block dot product; the driver uses the DRM accel core, GEM DMA 
 kernel.org, DRM accel / GEM DMA / drm_sched, KASAN + lockdep (+ one KCSAN run), QEMU qtest, Python 3.12 via `uv`
 for host scripts, Docker.
 
-**Spec:** `~/Desktop/hw-portfolio/docs/design.md` (H3 section) and `~/Desktop/hw-portfolio/contracts/mx_dot.md`
+`<portfolio>` is the directory that holds this repository and H1's `mxcore` (see `scripts/h1-path.sh`). Since the
+independent review (I4), `devbox/run.sh` mounts the checkout at its own path instead of `<portfolio>` at `/work`.
+
+**Spec:** `<portfolio>/docs/design.md` (H3 section) and `<portfolio>/contracts/mx_dot.md`
 (binding for the arithmetic and `mxdot_ref`). Read both before Task 1.
 
 ## Global Constraints
 
-- Repository: `~/Desktop/hw-portfolio/mxcore-accel` (new git repo, branch `main`). Never write outside it.
-  `~/Desktop/hw-portfolio/mxcore` belongs to the H1 project, developed at the same time: read-only for you, and only in
+- Repository: `<portfolio>/mxcore-accel` (new git repo, branch `main`). Never write outside it.
+  `<portfolio>/mxcore` belongs to the H1 project, developed at the same time: read-only for you, and only in
   Tasks 3 and 8.
 - No sudo; builds and VMs run through `devbox/run.sh`. Pin and record every version, tag, tarball hash and image
   digest in `docs/versions.md`. Third-party trees live in `third_party/` (git-ignored); our QEMU changes are committed
@@ -97,7 +100,7 @@ Device node: `/dev/accel/accel<N>` via `DRIVER_COMPUTE_ACCEL`.
 - [x] `devbox/Dockerfile`: `ubuntu:24.04` pinned by digest; packages: build-essential, flex, bison, bc, libelf-dev,
   libssl-dev, libglib2.0-dev, libpixman-1-dev, meson, ninja-build, python3-venv, git, curl, cpio, kmod, busybox-static,
   dwarves, pkg-config, xz-utils, zstd.
-- [x] `devbox/run.sh <cmd...>`: `docker run --rm --device /dev/kvm -v ~/Desktop/hw-portfolio:/work -w
+- [x] `devbox/run.sh <cmd...>`: `docker run --rm --device /dev/kvm -v <portfolio>:/work -w
   /work/mxcore-accel -u "$(id -u):$(id -g)" --group-add "$(getent group kvm | cut -d: -f3)" <image> "$@"`; builds the
   image if missing.
 - [x] Verify: `devbox/run.sh gcc --version`; `devbox/run.sh test -w /dev/kvm`. Commit.
@@ -196,7 +199,7 @@ control channel on a second serial port), `docs/results/faults.md`.
 
 ### Task 8: RTL backend from H1 (phase 3, gated)
 
-**Gate:** `~/Desktop/hw-portfolio/mxcore/STATUS.md` contains the line `PHASE1: DONE` **and**
+**Gate:** `<portfolio>/mxcore/STATUS.md` contains the line `PHASE1: DONE` **and**
 `scripts/check-ref-vs-h1.sh` passes on H1's vectors. If not, set `STATE: WAITING-H1`, stop, and on the next run check
 again.
 

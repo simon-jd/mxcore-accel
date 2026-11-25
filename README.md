@@ -32,14 +32,15 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 
 ## Try it
 
-Everything runs in the devbox container (`devbox/`); `scripts/check-all.sh --clean` rebuilds from scratch and runs
+Everything runs in the devbox container (`devbox/`), from any checkout location (a git worktree too; H1's repository is
+found by `scripts/h1-path.sh`, `$MXCORE_H1` overrides it). `scripts/check-all.sh --clean` rebuilds from scratch and runs
 every suite (about 10 minutes on a 32-thread host, mostly the two kernels and three guest runs; logs in
 `out/check/`). Step by step:
 
 ```
 scripts/fetch-sources.sh                          # QEMU v10.2.4 and Linux 7.3.6 into third_party/ (pinned, docs/versions.md)
 devbox/run.sh make host-test                      # C reference unit tests
-scripts/check-ref-vs-h1.sh                        # C reference vs H1's vectors (needs ../mxcore)
+scripts/check-ref-vs-h1.sh                        # C reference vs H1's vectors (H1 repo: scripts/h1-path.sh)
 rtl-backend/build.sh && devbox/run.sh make rtl-test
 scripts/build-qemu.sh && scripts/run-qtests.sh    # MXCORE_QTEST_BACKEND=rtl for the RTL backend
 scripts/build-kernel.sh kasan && scripts/build-driver.sh kasan
