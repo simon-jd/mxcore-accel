@@ -17,6 +17,14 @@ Everything else (descriptor ring, DMA, fp32 accumulation over K with `fp32_add_r
 | qtests (`scripts/run-qtests.sh`, `MXCORE_QTEST_BACKEND=rtl`) | 6/6 | 5/5 (`fault_hooks` skipped: needs exact virtual-clock timing) |
 | Guest suite, KASAN kernel (`scripts/run-vm.sh`, `MXCORE_DEVICE=...,backend=rtl,rtl-lib=...`) | PASS | PASS |
 
+What each row proves differs by backend. The guest GEMM checks and the qtest `single_gemm` compare the device's C
+matrix with expected values computed by `mxdot_ref` (the guest cases by `scripts/gen-gemm-case.py` through
+`libmxdot_ref.so`, the qtest in the test itself). With `backend=c` the device computes with that same `mxdot_ref`,
+so those checks test the plumbing (ring, DMA, matrix layout, accumulation order, fault recovery), not the arithmetic.
+The arithmetic of `mxdot_ref` is checked on the host only: against H1's vectors (independent expected values) and
+against a host-double oracle (`make host-test`). With `backend=rtl` the same guest checks compare H1's RTL with
+`mxdot_ref`, which is an independent arithmetic check end to end.
+
 ## Wall time per GEMM
 
 Measured in the guest (KVM, KASAN+lockdep kernel) from the submit ioctl to the wait returning, as printed by
