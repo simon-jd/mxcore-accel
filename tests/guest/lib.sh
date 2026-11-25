@@ -5,7 +5,7 @@ grep -q '^mxcore_accel ' /proc/modules || insmod /lib/modules/mxcore_accel.ko ||
 
 # check_kmemleak NAME: fail if kmemleak reports an unreferenced object allocated by the driver.
 check_kmemleak() {
-    [ -w /sys/kernel/debug/kmemleak ] || return 0
+    [ -w /sys/kernel/debug/kmemleak ] || { echo "$1: FAIL: /sys/kernel/debug/kmemleak not writable, leak check not run"; exit 1; }
     sleep 6     # kmemleak ignores objects younger than 5 s
     echo scan > /sys/kernel/debug/kmemleak
     echo scan > /sys/kernel/debug/kmemleak
