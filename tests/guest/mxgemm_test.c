@@ -199,6 +199,7 @@ static void run_one(int fd, const char *name)
     memcpy(a.map, cs.a, cs.a_len);
     memcpy(b.map, cs.b, cs.b_len);
     memset(c.map, 0xA5, cs.c_len);
+    uint64_t ext0 = reg("extensions"), resets0 = reg("resets");
     double t0 = now_ms();
     uint64_t seq = submit(fd, &a, &b, &c, cs.m, cs.n, cs.k);
     /* 60 s: the RTL backend needs ~8 s for the max case (the driver extends its timeout while PROGRESS moves) */
@@ -207,8 +208,12 @@ static void run_one(int fd, const char *name)
     if (st)
         die("%s: wait status %d", name, st);
     check_c(&cs, c.map, name);
-    printf("%s: %ux%ux%u seq %" PRIu64 " bit-exact, %.1f ms submit to done, backend %s\n", name, cs.m, cs.n,
-           cs.k, seq, dt, reg("BACKEND") ? "rtl" : "c");
+    printf("%s: %ux%ux%u seq %" PRIu64 " bit-exact, %.1f ms submit to done, backend %s, "
+           "timeout extensions +%" PRIu64 ", resets +%" PRIu64 "\n", name, cs.m, cs.n, cs.k, seq, dt,
+           reg("BACKEND") ? "rtl" : "c", reg("extensions") - ext0, reg("resets") - resets0);
+    /* A slow job that keeps making progress (backend=rtl, max) must be extended, never reset. */
+    if (reg("resets") != resets0)
+        die("%s: the device was reset while computing a healthy job", name);
     bo_close(fd, &a);
     bo_close(fd, &b);
     bo_close(fd, &c);
