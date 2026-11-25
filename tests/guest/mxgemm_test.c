@@ -576,36 +576,53 @@ static void test_reset_waiting(void)
 
 /*
  * A job the device has already started stalls (its completion is held). The reset must come about one
- * job_timeout_ms (500) after the device stopped making progress, not two. With backend=rtl the device keeps
- * computing the job after the stall is set (only completion is held), so time from PROGRESS's last change.
+ * job_timeout_ms (500) after the device stopped making progress, not two.
+ *
+ * Two small jobs (mp3) are queued back to back with x-fault-delay-ms 300, so each holds the device for 300 ms of
+ * modelled time after its compute. The device starts the second job only when the first completes, i.e. after the
+ * driver ran it: PROGRESS moves after run_job, as it does for any queued job and for every job with backend=rtl.
+ * The stall is set while the second job is computed but not complete. (A single job with backend=c computes inline
+ * in the doorbell write, before run_job reads PROGRESS, so it cannot show the problem.)
+ * Time is measured from the later of PROGRESS's last observed change and the stall taking effect.
  */
 static void test_stall_inflight(void)
 {
     int fd = open_node();
     struct mxcase cs;
     struct gemm g;
-    load_case("max", &cs);
-    uint64_t bos0 = reg("bos"), resets0 = reg("resets");
-    gemm_new(fd, &cs, 1, &g);
+    load_case("mp3", &cs);
+    uint64_t bos0 = reg("bos"), resets0 = reg("resets"), ext0 = reg("extensions");
+    gemm_new(fd, &cs, 2, &g);
     alarm(60);
 
-    uint64_t p = reg("PROGRESS");
+    hostctl("qom-set x-fault-delay-ms 300");
     double t0 = now_ms();
-    uint64_t seq = gemm_submit(fd, &g, 0);
-    while (reg("PROGRESS") == p && now_ms() - t0 < 5000)
-        usleep(1000);
-    if (reg("PROGRESS") == p)
-        die("PROGRESS did not move within 5 s of submitting the max job");
+    uint64_t first = gemm_submit(fd, &g, 0);
+    uint64_t seq = gemm_submit(fd, &g, 1);
+    if (wait_seq(fd, first, 5LL * 1000 * 1000 * 1000))
+        die("first job did not complete");
+    double t_moved = now_ms();
+    uint64_t p = reg("PROGRESS");
     hostctl("qom-set x-fault-stall true");
-    double t_stall = now_ms() - t0;
+    double t_stall = now_ms();
+    if (wait_seq(fd, seq, 0) == 0) {
+        hostctl("qom-set x-fault-stall false");
+        hostctl("qom-set x-fault-delay-ms 0");
+        die("job finished before the stall took effect (%.0f ms after submit)", t_stall - t0);
+    }
 
-    double t_moved = now_ms(), t_reset = 0;
+    double t_reset = 0, t_ext = 0;
     p = reg("PROGRESS");
+    uint64_t ext = ext0;
     while (now_ms() - t0 < 40000) {
-        uint64_t q = reg("PROGRESS");
+        uint64_t q = reg("PROGRESS"), e = reg("extensions");
         if (q != p) {
             p = q;
             t_moved = now_ms();
+        }
+        if (e != ext) {
+            ext = e;
+            t_ext = now_ms();
         }
         if (reg("resets") != resets0) {
             t_reset = now_ms();
@@ -614,15 +631,21 @@ static void test_stall_inflight(void)
         usleep(2000);
     }
     hostctl("qom-set x-fault-stall false");
+    hostctl("qom-set x-fault-delay-ms 0");
     if (!t_reset)
         die("no reset within 40 s of stalling a started job");
     int st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
     if (st != -ETIMEDOUT)
         die("stalled job: status %d, want -ETIMEDOUT (%d)", st, -ETIMEDOUT);
-    double lag = t_reset - t_moved;
-    printf("stall_inflight: stalled %.0f ms after submit, PROGRESS last moved at %.0f ms, reset at %.0f ms: "
-           "%.0f ms after the device stopped (job_timeout_ms 500), backend %s\n",
-           t_stall, t_moved - t0, t_reset - t0, lag, reg("BACKEND") ? "rtl" : "c");
+    double t_stop = t_moved > t_stall ? t_moved : t_stall;
+    double lag = t_reset - t_stop;
+    printf("stall_inflight: stall set %.0f ms after submit, PROGRESS last moved at %.0f ms, reset at %.0f ms: "
+           "%.0f ms after the device stopped (job_timeout_ms 500), extensions +%" PRIu64 ", backend %s\n",
+           t_stall - t0, t_moved - t0, t_reset - t0, lag, ext - ext0, reg("BACKEND") ? "rtl" : "c");
+    fflush(stdout);
+    if (t_ext && t_ext - t_stop > 100)
+        die("timeout extension granted at %.0f ms, %.0f ms after the device stopped making progress", t_ext - t0,
+            t_ext - t_stop);
     if (lag > 800)
         die("reset came %.0f ms after the device stopped making progress, want at most one period (500) + 300",
             lag);
