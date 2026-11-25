@@ -699,6 +699,7 @@ static void test_kill_inflight(void)
 /* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */
 #define ST_WORKERS 4
 #define ST_CASES 5
+#define ST_LONG_STALL_US 800000  /* > job_timeout_ms (500) + MXCORE_PROGRESS_PROBE_MS (50) + slack */
 static const char *st_case_names[ST_CASES] = { "small", "mp0", "mp1", "mp2", "mp3" };
 static struct mxcase st_cases[ST_CASES];
 
@@ -775,7 +776,7 @@ static void test_stress(int seconds)
     uint64_t bos0 = reg("bos"), resets0 = reg("resets"), lost0 = reg("lost_irqs");
     unsigned seed = 12345;
     pid_t w[ST_WORKERS];
-    int kills = 0, stalls = 0, drops = 0, delays = 0;
+    int kills = 0, stalls = 0, long_stalls = 0, drops = 0, delays = 0;
 
     for (int i = 0; i < ST_WORKERS; i++)
         w[i] = stress_spawn(rand_r(&seed), st);
@@ -792,12 +793,16 @@ static void test_stress(int seconds)
             w[i] = stress_spawn(rand_r(&seed), st);
             kills++;
             break;
-        case 1:
+        case 1: {
+            /* 100-1300 ms: the longer ones outlast a timeout period plus the PROGRESS probe and must reset */
+            unsigned us = 100000 + rand_r(&seed) % 1200000;
             hostctl("qom-set x-fault-stall true");
-            usleep(100000 + rand_r(&seed) % 600000);
+            usleep(us);
             hostctl("qom-set x-fault-stall false");
             stalls++;
+            long_stalls += us >= ST_LONG_STALL_US;
             break;
+        }
         case 2:
             hostctl("qom-set x-fault-drop-irq true");
             usleep(200000 + rand_r(&seed) % 600000);
@@ -820,12 +825,20 @@ static void test_stress(int seconds)
     if (reg("STATUS") != 0 || reg("ERROR_CODE") != 0)
         die("device not idle after stress: STATUS 0x%" PRIx64 " ERROR_CODE %" PRIu64, reg("STATUS"),
             reg("ERROR_CODE"));
+    uint64_t resets = reg("resets") - resets0, lost = reg("lost_irqs") - lost0;
+    printf("stress: %ds, %" PRIu64 " ok, %" PRIu64 " -ETIMEDOUT, %" PRIu64 " -EIO, %" PRIu64 " abandoned; "
+           "%d kills, %d stalls (%d >= %d ms), %d irq drops, %d delay changes; resets +%" PRIu64
+           ", lost irqs +%" PRIu64 "\n",
+           seconds, st->ok, st->etimedout, st->eio, st->abandoned, kills, stalls, long_stalls,
+           ST_LONG_STALL_US / 1000, drops, delays, resets, lost);
     if (!st->ok)
         die("stress: no job completed");
-    printf("stress: %ds, %" PRIu64 " ok, %" PRIu64 " -ETIMEDOUT, %" PRIu64 " -EIO, %" PRIu64 " abandoned; "
-           "%d kills, %d stalls, %d irq drops, %d delay changes; resets +%" PRIu64 ", lost irqs +%" PRIu64 "\n",
-           seconds, st->ok, st->etimedout, st->eio, st->abandoned, kills, stalls, drops, delays,
-           reg("resets") - resets0, reg("lost_irqs") - lost0);
+    /* The faults must actually have gone through the recovery paths, not just failed to hang anything. */
+    if (long_stalls && (!resets || !st->etimedout))
+        die("stress: %d stalls of >= %d ms but resets +%" PRIu64 ", %" PRIu64 " -ETIMEDOUT (want both > 0)",
+            long_stalls, ST_LONG_STALL_US / 1000, resets, st->etimedout);
+    if (drops && !lost)
+        die("stress: %d irq drop windows but no lost interrupt was recovered", drops);
 
     /* And the device still computes correctly. */
     int fd = open_node();
