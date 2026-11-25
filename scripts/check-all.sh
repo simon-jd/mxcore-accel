@@ -2,7 +2,7 @@
 # Build everything and run every test suite. Usage: scripts/check-all.sh [--clean]
 #   --clean   delete build/ and out/ first (a rebuild from scratch; third_party/ sources are kept)
 # Each step runs in the devbox through its own script. Logs: out/check/<step>.log; serial logs out/serial-<run>.log.
-# Needs ../mxcore (H1) for the RTL source at the pinned commit and its vectors.
+# Needs H1 (scripts/h1-path.sh: $MXCORE_H1, default mxcore next to the main checkout) for the RTL source at the pinned commit and its vectors.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,7 +31,7 @@ vm() {   # vm <name> <kernel flavor> [MXCORE_DEVICE]
     cp out/serial.log "out/serial-$name.log"
 }
 
-RTL_DEV=mxcore-accel,id=mx,backend=rtl,rtl-lib=/work/mxcore-accel/build/rtl-backend/libmxdot_rtl.so
+RTL_DEV=mxcore-accel,id=mx,backend=rtl,rtl-lib=$PWD/build/rtl-backend/libmxdot_rtl.so
 
 step fetch-sources      scripts/fetch-sources.sh
 step devbox             devbox/run.sh true

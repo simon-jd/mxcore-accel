@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Extract H1's vectors/*.vec at the commit pinned in docs/versions.md ("| H1 RTL |" row) into build/h1/vectors/.
-# Reads ../mxcore only through git (never its working tree). Prints the extracted file paths, one per line.
+# Reads H1 (scripts/h1-path.sh) only through git (never its working tree). Prints the extracted file paths, one per line.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-H1=../mxcore
+H1="$(scripts/h1-path.sh)"
 COMMIT="$(grep -m1 '^| H1 RTL |' docs/versions.md | grep -o '[0-9a-f]\{40\}')"
 [ -n "$COMMIT" ] || { echo "h1-vectors: no H1 RTL commit in docs/versions.md" >&2; exit 1; }
 OUT=build/h1/vectors

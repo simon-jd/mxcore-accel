@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh rtl-backend/build.sh "$@"; fi
 
-H1=../mxcore
+H1="$(scripts/h1-path.sh)"
 COMMIT="$(grep -m1 '^| H1 RTL |' docs/versions.md | grep -o '[0-9a-f]\{40\}')"
 [ -n "$COMMIT" ] || { echo "rtl-backend: no H1 RTL commit in docs/versions.md" >&2; exit 1; }
 OUT=build/rtl-backend

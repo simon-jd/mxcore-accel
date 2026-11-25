@@ -11,11 +11,24 @@ LINUX_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x
 mkdir -p third_party
 cd third_party
 
+# MXCORE_SOURCES=<dir>: take the sources from another checkout's third_party/ instead of the network (QEMU is cloned
+# from that git repository at the pinned tag; the Linux tree, checksum-verified there, is hard-link copied).
+SRC_CACHE="${MXCORE_SOURCES:+$(realpath "$MXCORE_SOURCES")}"
 if [ ! -d qemu/.git ]; then
-    git clone -q --depth 1 --branch "$QEMU_TAG" "$QEMU_URL" qemu
+    if [ -n "$SRC_CACHE" ]; then
+        git clone -q --depth 1 --branch "$QEMU_TAG" "file://$SRC_CACHE/qemu" qemu
+        git -C qemu remote set-url origin "$QEMU_URL"
+    else
+        git clone -q --depth 1 --branch "$QEMU_TAG" "$QEMU_URL" qemu
+    fi
 fi
 echo "qemu $QEMU_TAG commit $(git -C qemu rev-parse "$QEMU_TAG^{commit}")"
 
+if [ ! -d "linux-$LINUX_VER" ] && [ -n "$SRC_CACHE" ]; then
+    cp -al "$SRC_CACHE/linux-$LINUX_VER" "linux-$LINUX_VER"
+    cp "$SRC_CACHE/linux-sha256sums.asc" .
+    echo "linux-$LINUX_VER copied from $SRC_CACHE"
+fi
 if [ ! -d "linux-$LINUX_VER" ]; then
     curl -fsSLO "$LINUX_URL/linux-$LINUX_VER.tar.xz"
     curl -fsSL "$LINUX_URL/sha256sums.asc" -o linux-sha256sums.asc
