@@ -13,7 +13,7 @@ Everything else (descriptor ring, DMA, fp32 accumulation over K with `fp32_add_r
 
 | Check | C | RTL |
 |---|---|---|
-| Host: H1's vectors (`scripts/check-ref-vs-h1.sh`, C) and those plus `tests/host/sample.vec` (`make rtl-test`, RTL) | 101,276 lines, 0 mismatches | 101,283 lines, 0 mismatches (one at a time and streamed in batches of 4096) |
+| Host: H1's vectors (expected values from H1's Python reference model; `scripts/check-ref-vs-h1.sh`, C) and those plus `tests/host/sample.vec` (`make rtl-test`, RTL) | 101,276 lines, 0 mismatches | 101,283 lines, 0 mismatches (one at a time and streamed in batches of 4096) |
 | qtests (`scripts/run-qtests.sh`, `MXCORE_QTEST_BACKEND=rtl`) | 6/6 | 5/5 (`fault_hooks` skipped: needs exact virtual-clock timing) |
 | Guest suite, KASAN kernel (`scripts/run-vm.sh`, `MXCORE_DEVICE=...,backend=rtl,rtl-lib=...`) | PASS | PASS |
 

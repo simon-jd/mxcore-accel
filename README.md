@@ -10,7 +10,7 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 
 | What | Result |
 |---|---|
-| C reference vs H1's RTL vectors | 101,276 / 101,276 identical (H1 `3e73790`) |
+| C reference vs H1's test vectors (expected values from H1's Python reference model, exact rationals) | 101,276 / 101,276 identical (H1 `3e73790`; `scripts/check-ref-vs-h1.sh`) |
 | C reference vs host-double oracle | 6,000,036 checks, 0 failures |
 | RTL backend (Verilated H1 `mx_dot`, ARCH=1) vs the same vectors | 101,283 / 101,283 identical (H1 `3e73790`; `make rtl-test`) |
 | QEMU qtests | 6/6 with C, 5/5 with RTL (fault-timing test is C only) |
