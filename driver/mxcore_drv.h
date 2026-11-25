@@ -58,6 +58,11 @@ struct mxcore_dev {
 
 /* A job whose timeout fires while the device is still making progress gets at most this many more. */
 #define MXCORE_MAX_EXTENSIONS	120
+/*
+ * "Still making progress" means PROGRESS moves within this window at the timeout. The slowest legitimate
+ * rate is backend=rtl on the largest K (4096): one output element, +128 to PROGRESS, about every 0.13 ms.
+ */
+#define MXCORE_PROGRESS_PROBE_MS	50
 
 static inline struct mxcore_dev *to_mxcore(struct drm_device *drm)
 {
@@ -91,7 +96,6 @@ struct mxcore_job {
 	struct mxcore_desc desc;	/* ready at submit; seq filled in by run_job, reused by replay */
 	struct dma_fence *hw_fence;	/* allocated at submit, initialised by run_job */
 	bool hw_fence_live;		/* dma_fence_init() done: release with put, else kfree */
-	u32 progress;			/* PROGRESS at run_job / at the last timeout extension */
 	u32 extensions;			/* timeouts extended so far (timeout handler only) */
 	struct list_head node;		/* mx->inflight, under job_lock */
 };

@@ -569,6 +569,63 @@ static void test_reset_waiting(void)
            eio, resets0, reg("resets"));
 }
 
+/*
+ * A job the device has already started stalls (its completion is held). The reset must come about one
+ * job_timeout_ms (500) after the device stopped making progress, not two. With backend=rtl the device keeps
+ * computing the job after the stall is set (only completion is held), so time from PROGRESS's last change.
+ */
+static void test_stall_inflight(void)
+{
+    int fd = open_node();
+    struct mxcase cs;
+    struct gemm g;
+    load_case("max", &cs);
+    uint64_t bos0 = reg("bos"), resets0 = reg("resets");
+    gemm_new(fd, &cs, 1, &g);
+    alarm(60);
+
+    uint64_t p = reg("PROGRESS");
+    double t0 = now_ms();
+    uint64_t seq = gemm_submit(fd, &g, 0);
+    while (reg("PROGRESS") == p && now_ms() - t0 < 5000)
+        usleep(1000);
+    if (reg("PROGRESS") == p)
+        die("PROGRESS did not move within 5 s of submitting the max job");
+    hostctl("qom-set x-fault-stall true");
+    double t_stall = now_ms() - t0;
+
+    double t_moved = now_ms(), t_reset = 0;
+    p = reg("PROGRESS");
+    while (now_ms() - t0 < 40000) {
+        uint64_t q = reg("PROGRESS");
+        if (q != p) {
+            p = q;
+            t_moved = now_ms();
+        }
+        if (reg("resets") != resets0) {
+            t_reset = now_ms();
+            break;
+        }
+        usleep(2000);
+    }
+    hostctl("qom-set x-fault-stall false");
+    if (!t_reset)
+        die("no reset within 40 s of stalling a started job");
+    int st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
+    if (st != -ETIMEDOUT)
+        die("stalled job: status %d, want -ETIMEDOUT (%d)", st, -ETIMEDOUT);
+    double lag = t_reset - t_moved;
+    printf("stall_inflight: stalled %.0f ms after submit, PROGRESS last moved at %.0f ms, reset at %.0f ms: "
+           "%.0f ms after the device stopped (job_timeout_ms 500), backend %s\n",
+           t_stall, t_moved - t0, t_reset - t0, lag, reg("BACKEND") ? "rtl" : "c");
+    if (lag > 800)
+        die("reset came %.0f ms after the device stopped making progress, want at most one period (500) + 300",
+            lag);
+    gemm_close(fd, &g);
+    close(fd);
+    expect_quiescent("stall_inflight", bos0);
+}
+
 #define KILL_JOBS 8
 
 static void kill_victim(const struct mxcase *cs, int ready_fd)
@@ -785,7 +842,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 2)
-        die("usage: mxgemm_test small|max|multi|bad|close_queued|wait_timeout|lost_irq|reset_waiting|"
+        die("usage: mxgemm_test small|max|multi|bad|close_queued|wait_timeout|lost_irq|reset_waiting|stall_inflight|"
             "kill_inflight|stress SECONDS");
     test_name = argv[1];
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -805,6 +862,8 @@ int main(int argc, char **argv)
         test_lost_irq();
     } else if (!strcmp(argv[1], "reset_waiting")) {
         test_reset_waiting();
+    } else if (!strcmp(argv[1], "stall_inflight")) {
+        test_stall_inflight();
     } else if (!strcmp(argv[1], "kill_inflight")) {
         test_kill_inflight();
     } else {

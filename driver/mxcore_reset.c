@@ -7,7 +7,7 @@
  *
  *  1. Lost interrupt: if the device did finish the job (COMPLETED_SEQ moved, but no MSI arrived), retire
  *     what it finished and report "no hang". The results are valid; nothing is reset.
- *  1b. Slow device: if PROGRESS (blocks computed) moved since the job was submitted or last extended,
+ *  1b. Slow device: if PROGRESS (blocks computed) moves during a short probe (MXCORE_PROGRESS_PROBE_MS),
  *     report "no hang" so the job gets another period (at most MXCORE_MAX_EXTENSIONS times).
  *  2. Otherwise pause the scheduler's work queue, mask and drain the IRQ, CTRL.RESET the device, retire whatever had
  *     finished before the reset (COMPLETED_SEQ survives it), and fail the job at the ring head — the
@@ -16,6 +16,7 @@
  *     in order and with their original seqs. Their hardware fences are untouched, so nothing violates
  *     the dma_fence rules the deprecated drm_sched_resubmit_jobs() breaks. Resume the work queue.
  */
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 
 #include <drm/drm_drv.h>
@@ -54,6 +55,25 @@ static u32 mxcore_replay(struct mxcore_dev *mx)
 	return n;
 }
 
+/*
+ * Retire whatever the device finished; true if that includes @job (and the device reported no error).
+ * Retiring something here means its interrupt never arrived: count it as a lost IRQ.
+ */
+static bool mxcore_job_finished(struct mxcore_job *job)
+{
+	struct mxcore_dev *mx = job->mx;
+	u32 retired = mxcore_retire_done(mx);
+
+	if (READ_ONCE(mx->hw_err) || !dma_fence_is_signaled(job->hw_fence))
+		return false;
+	/* retired == 0: it finished normally and just has not been freed yet */
+	if (retired) {
+		atomic_inc(&mx->lost_irqs);
+		drm_warn(&mx->drm, "job seq %llu finished without an interrupt\n", job->hw_fence->seqno);
+	}
+	return true;
+}
+
 enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 {
 	struct mxcore_job *job = to_mxcore_job(bad);
@@ -61,37 +81,37 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 	struct mxcore_job *guilty;
 	LIST_HEAD(list);
 	u64 guilty_seq = 0;
-	u32 hw_err, replayed, retired;
+	u32 hw_err, replayed;
 	int err, idx;
 
 	/* Unplugged: mxcore_remove() already failed every hardware fence, so the job is about to finish. */
 	if (!drm_dev_enter(&mx->drm, &idx))
 		return DRM_GPU_SCHED_STAT_NO_HANG;
 
-	retired = mxcore_retire_done(mx);
-	if (!READ_ONCE(mx->hw_err) && dma_fence_is_signaled(job->hw_fence)) {
-		/* retired == 0: it finished normally and just has not been freed yet */
-		if (retired) {
-			atomic_inc(&mx->lost_irqs);
-			drm_warn(&mx->drm, "job seq %llu finished without an interrupt\n",
-				 job->hw_fence->seqno);
-		}
+	if (mxcore_job_finished(job)) {
 		drm_dev_exit(idx);
 		return DRM_GPU_SCHED_STAT_NO_HANG;
 	}
 
 	/*
 	 * Slow, not hung: a slow backend (backend=rtl, a cycle-level model of the RTL) can take seconds
-	 * for a large GEMM. If PROGRESS moved since run_job or the last extension, the device is still
-	 * working through the ring; give the job another timeout period, up to MXCORE_MAX_EXTENSIONS.
+	 * for a large GEMM. If PROGRESS moves now, over a short probe window, the device is still working
+	 * through the ring; give the job another timeout period, up to MXCORE_MAX_EXTENSIONS. Sampling
+	 * now rather than comparing with a value from run_job matters: a job that made progress and then
+	 * stalled must be reset at this timeout, not get one more period first.
 	 */
 	if (!READ_ONCE(mx->hw_err) && job->extensions < MXCORE_MAX_EXTENSIONS) {
 		u32 progress = mx_rd(mx, MXCORE_PROGRESS);
 
-		if (progress != job->progress) {
-			job->progress = progress;
+		msleep(MXCORE_PROGRESS_PROBE_MS);
+		if (mx_rd(mx, MXCORE_PROGRESS) != progress) {
 			job->extensions++;
 			atomic_inc(&mx->extensions);
+			drm_dev_exit(idx);
+			return DRM_GPU_SCHED_STAT_NO_HANG;
+		}
+		/* It may have finished during the probe (the device stops adding to PROGRESS then, too). */
+		if (mxcore_job_finished(job)) {
 			drm_dev_exit(idx);
 			return DRM_GPU_SCHED_STAT_NO_HANG;
 		}
