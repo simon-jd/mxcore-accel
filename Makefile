@@ -14,9 +14,10 @@ host-test: $(HOSTB)/test_mxdot_ref $(HOSTB)/mxdot_tool
 	scripts/test-h1-checks.sh
 
 # The RTL backend against our sample vectors and every H1 vector line at the pinned H1 commit.
+# The vector list is a plain assignment so that a failing h1-vectors.sh fails the recipe.
 RTL_LIB := build/rtl-backend/libmxdot_rtl.so
 rtl-test: $(HOSTB)/mxdot_tool $(RTL_LIB)
-	$(HOSTB)/mxdot_tool --rtl $(RTL_LIB) tests/host/sample.vec $$(scripts/h1-vectors.sh)
+	vecs="$$(scripts/h1-vectors.sh)" && $(HOSTB)/mxdot_tool --rtl $(RTL_LIB) tests/host/sample.vec $$vecs
 
 $(HOSTB)/test_mxdot_ref: tests/host/test_mxdot_ref.c qemu-device/mxdot_ref.c qemu-device/mxdot_ref.h
 	@mkdir -p $(HOSTB)

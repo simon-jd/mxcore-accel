@@ -3,6 +3,8 @@
 # Reads H1 (scripts/h1-path.sh) only through git (never its working tree). Prints the extracted file paths, one per line.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# build/h1/commit names the commit of the last successful run only: a failed run must not leave an older one behind.
+rm -f build/h1/commit
 H1="$(scripts/h1-path.sh)"
 COMMIT="$(grep -m1 '^| H1 RTL |' docs/versions.md | grep -o '[0-9a-f]\{40\}')"
 [ -n "$COMMIT" ] || { echo "h1-vectors: no H1 RTL commit in docs/versions.md" >&2; exit 1; }

@@ -1,6 +1,6 @@
 // Check mx_dot vector files (contracts/mx_dot.md format) against mxdot_ref, and optionally against the RTL backend.
 // Usage: mxdot_tool [--rtl LIB.so] FILE.vec...
-//   Prints "checked N mismatches M"; exit 1 on any mismatch or parse error.
+//   Prints "checked N mismatches M"; exit 1 on any mismatch or parse error, or if no line was checked (N = 0).
 //   --rtl: every line also goes through mxdot_rtl_dot (one block at a time) and, in batches, through
 //   mxdot_rtl_dot_n (blocks streamed back to back); both must equal the expected value.
 #define _POSIX_C_SOURCE 200809L
@@ -146,5 +146,10 @@ int main(int argc, char **argv)
                (unsigned long long)rp->cycles(rp->ctx));
     }
     printf("checked %ld mismatches %ld parse-errors %ld\n", checked, bad, errors);
+    if (!checked) {
+        // No files, or files with no vector line: nothing was compared, so this is not a pass.
+        fprintf(stderr, "mxdot_tool: no vector lines checked\n");
+        return 1;
+    }
     return (bad || errors) ? 1 : 0;
 }
