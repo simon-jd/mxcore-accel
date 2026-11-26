@@ -18,7 +18,7 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | Guest suite: KCSAN kernel | 13/13, no KCSAN reports in driver, DRM or dma-fence code |
 | 256×256×4096 GEMM, submit to done | first run per suite: 337–870 ms with C (KASAN and KCSAN kernels), 9.0–10.5 s with RTL (13–24× C on the same kernel and run), always bit-exact (host under load, see below) |
 | 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–7,938 jobs ok with C, 2,434–2,704 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
-| Hang recovery | guilty job `-ETIMEDOUT` 723–763 ms after its submit (500 ms timeout + 200 ms progress probe + scheduling); innocent queued job replayed and correct, its submit-to-done time 4–26 ms longer than the guilty job's (two processes with different submit times; the gap mostly measures the test's own un-stall round trip, see `docs/results/faults.md`); a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
+| Hang recovery | guilty job failed (`-ETIMEDOUT` in R0–R3; `-EIO` since the refactor, see `docs/results/faults.md`) 723–763 ms after its submit (500 ms timeout + 200 ms progress probe + scheduling); innocent queued job replayed and correct, its submit-to-done time 4–26 ms longer than the guilty job's (two processes with different submit times; the gap mostly measures the test's own un-stall round trip, see `docs/results/faults.md`); a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
 
 Ranges are observed min–max values, not bounds, over the four full regressions of 2026-11-25 (R0–R3 in
 [docs/results/runs.md](docs/results/runs.md)). Each was `scripts/check-all.sh --clean` in a clean worktree: R0, R2 and
@@ -35,8 +35,11 @@ depend on it.
 | Device model (`patches/qemu/`): registers, descriptor ring, DMA, timing, fault hooks, RTL worker thread, PROGRESS | QEMU PCIe/MSI-X/DMA/timer/BH/QOM infrastructure, qtest |
 | `mxdot_ref` + `fp32_add_rne` (integer-only, contract-exact) | — |
 | RTL backend glue (`rtl-backend/`): handshake driver, C ABI, build | H1's `rtl/mx_dot.sv` (separate project), Verilator 5.020 |
-| Driver (`driver/`): uapi, validation, job lifetime, ring, IRQ path, timeout/reset/replay, progress-aware timeout | DRM accel core, GEM DMA helpers, `drm_sched`, `dma_fence`, `dma_resv` |
+| Driver (`driver/`): uapi, validation, job lifetime, ring, IRQ path, timeout/reset/replay, progress-aware timeout | DRM accel core, GEM DMA helpers, `drm_sched`, `dma_fence` |
 | Guest harness: initramfs, test programs, serial verdicts, KASAN/KCSAN triage, host-controlled fault injection over QMP | Linux 7.3.6 (KASAN, KCSAN, lockdep, kmemleak), KVM, busybox |
+
+Synchronisation is explicit: a job's completion is reported by `MXCORE_WAIT` only, and buffers carry no implicit
+fences (the driver adds nothing to their reservation objects; see the uapi header).
 
 ## Requirements
 
@@ -53,11 +56,13 @@ depend on it.
 Apart from `scripts/fetch-sources.sh`, everything runs in the devbox container (`devbox/`), from any checkout location
 (a git worktree too; H1's repository is found by `scripts/h1-path.sh`, `$MXCORE_H1` overrides it).
 `scripts/check-all.sh --clean` rebuilds from scratch and runs every suite (about 10 minutes on a 32-thread host, mostly
-the two kernels and three guest runs; logs in `out/check/`). Step by step:
+the two kernels and three guest runs; logs in `out/check/`). There is no hosted CI: the guest suites need KVM and two
+kernel builds, so `check-all.sh --clean` is the gate, and `docs/results/runs.md` keeps the result lines of each full run.
+Step by step:
 
 ```
 scripts/fetch-sources.sh                          # QEMU v10.2.4 and Linux 7.3.6 into third_party/ (pinned, docs/versions.md)
-devbox/run.sh make host-test                      # C reference unit tests
+devbox/run.sh make host-test                      # C reference unit tests, harness and style checks
 scripts/check-ref-vs-h1.sh                        # C reference vs H1's vectors (H1 repo: scripts/h1-path.sh)
 rtl-backend/build.sh && devbox/run.sh make rtl-test
 scripts/build-qemu.sh && scripts/run-qtests.sh    # MXCORE_QTEST_BACKEND=rtl for the RTL backend

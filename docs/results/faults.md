@@ -33,7 +33,8 @@ does this:
    - masks the IRQ and drains it;
    - resets the device with `CTRL.RESET`;
    - retires whatever finished before the reset (`COMPLETED_SEQ` survives the reset);
-   - fails the job at the head of the ring with `-ETIMEDOUT` (`-EIO` after a device error);
+   - fails the job at the head of the ring with `-EIO` (after a hang as after a device error), unless the timed-out
+     job finished between the last probe poll and the reset: then nobody is blamed and every job is replayed;
    - reprograms the ring and writes the remaining jobs back in order with their original seqs;
    - resumes the work queue.
 3. **Process killed.** `drm_sched_entity_destroy` drops the jobs that have not started. Jobs already on the ring run to
@@ -72,7 +73,8 @@ replayed job can finish only after the parent has seen the reset (it polls debug
 the stall through `hostctl` and QMP on the host. The host was shared with other work (load average 14-39 across
 those runs), which widens these times. Since the round-2 recheck
 (m-4) the stress test counts stalls >= 1000 ms as long (500 ms timeout + 200 ms probe + 300 ms host slack) and
-requires a reset and an `-ETIMEDOUT` when there was one; R0 and R1 used 800 ms (7 or 8 long stalls per run).
+requires a reset and a failed job when there was one (`-ETIMEDOUT` in R0-R3, `-EIO` since the refactor, see the
+status note below); R0 and R1 used 800 ms (7 or 8 long stalls per run).
 
 The stress test checks every job that returns status 0 against the C reference, bit for bit. At the end it requires
 that no jobs are in flight, the BO count is back to its starting value, `STATUS` and `ERROR_CODE` are 0, and a
@@ -110,8 +112,13 @@ as `other` and the run passed.
   list:
   - If that job was the guilty one, its hardware fence is already signaled and `free_job` releases it.
   - If it was innocent, it was replayed and finishes normally.
-- **`-ETIMEDOUT` rather than `-EIO` for a stalled job.** The plan allowed `-EIO` or completion. The driver uses
-  `-ETIMEDOUT` for a hang and keeps `-EIO` for errors the device reports, so user space can tell the two apart.
+- **`-EIO` for a job lost to a reset, hang or device error.** Until the refactor (2026-11-25) the driver gave the
+  guilty job of a hang `-ETIMEDOUT`, to tell a hang from a device error. But WAIT also reports `-ETIMEDOUT` for "not
+  finished within `timeout_ns`", so a dead job looked like a live one on every later WAIT, and the uapi header (and
+  the plan's review focus 2) said a reset job gets `-EIO`. Now it does (`docs/review/refactor-review.md`, RR-I1):
+  `-ETIMEDOUT` only ever means "not finished yet". The kernel log (`timed out: reset` vs `device error`) and the
+  debugfs counters (`timeouts`, `resets`) still tell a hang from a device error. The R0-R3 rows above predate this
+  and show `-ETIMEDOUT` for the guilty job.
 - **Separate test scripts.** There are six fault test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
   `test_stall_inflight.sh`, `test_pause_at_timeout.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of
   one `test_faults.sh`, so each one passes or fails on its own in `tests/guest/list`.
