@@ -51,7 +51,7 @@ in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the 
 | Test | C, KASAN + lockdep + kmemleak | C, KCSAN | RTL, KASAN |
 |---|---|---|---|
 | `test_lost_irq` | recovered after 507 ms without a reset, next 4 jobs in 1 ms | 503 ms, next 4 in 2 ms | 504 ms, next 4 in 2 ms |
-| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 725 ms, replayed job ok at 737 ms | 763 ms / 781 ms | 725 ms / 751 ms |
+| `test_reset_while_waiting` | guilty `-ETIMEDOUT` 725 ms after its submit, replayed job ok 737 ms after its own submit | 763 ms / 781 ms | 725 ms / 751 ms |
 | `test_stall_inflight` | reset 710 ms after the device stopped, 0 extensions | 731 ms, 0 | 701 ms, 0 |
 | `test_pause_at_timeout` | job without progress for 100 ms at its timeout finished at 600 ms, status 0, 0 resets; timeout handler +1, finished during the probe +1 | same (601 ms) | same (601 ms) |
 | `test_kill_inflight` | victim killed with 8 jobs on the ring, bystander ok, kmemleak clean | same | same |
@@ -59,12 +59,18 @@ in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the 
 | the 7 phase-1 tests | pass | pass | pass |
 
 That table is one run. Over the four full regressions of 2026-11-25 (R0-R3 in runs.md; R1 is the round-2 recheck's
-run) the values ranged: `test_lost_irq` 501-509 ms; guilty job 723-763 ms, replayed job 4-26 ms after it;
-`test_stall_inflight` 690-734 ms; stress 8-10 resets and 32-39 lost IRQs per run. These are observed ranges, not bounds; the tests' own
-limits are 950 ms for `test_stall_inflight` and the stress assertions described below.
+run) the values ranged: `test_lost_irq` 501-509 ms; guilty job 723-763 ms, replayed job's time 4-26 ms longer than
+the guilty job's; `test_stall_inflight` 690-734 ms; stress 8-10 resets and 32-39 lost IRQs per run. These are
+observed ranges, not bounds; the tests' own limits are 950 ms for `test_stall_inflight` and the stress assertions
+described below.
 
-The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. The host was shared
-with other work (load average 14-39 across those runs), which widens the replay times. Since the round-2 recheck
+The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. Each
+`test_reset_while_waiting` time is one waiter process's own submit-to-done time; the two waiters submit at slightly
+different moments, so the 4-26 ms is the difference of two durations with different start times, not a replay
+latency. It also includes the test's own un-stall round trip: `x-fault-stall` stays set across the reset, so the
+replayed job can finish only after the parent has seen the reset (it polls debugfs `resets` every 10 ms) and cleared
+the stall through `hostctl` and QMP on the host. The host was shared with other work (load average 14-39 across
+those runs), which widens these times. Since the round-2 recheck
 (m-4) the stress test counts stalls >= 1000 ms as long (500 ms timeout + 200 ms probe + 300 ms host slack) and
 requires a reset and an `-ETIMEDOUT` when there was one; R0 and R1 used 800 ms (7 or 8 long stalls per run).
 

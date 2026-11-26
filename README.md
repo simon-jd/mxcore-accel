@@ -18,7 +18,7 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | Guest suite: KCSAN kernel | 13/13, no KCSAN reports in driver, DRM or dma-fence code |
 | 256×256×4096 GEMM, submit to done | first run per suite: 337–870 ms with C (KASAN and KCSAN kernels), 9.0–10.5 s with RTL (13–24× C on the same kernel and run), always bit-exact (host under load, see below) |
 | 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–7,938 jobs ok with C, 2,434–2,704 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
-| Hang recovery | guilty job `-ETIMEDOUT` at 723–763 ms (500 ms timeout + 200 ms progress probe + scheduling), innocent queued job replayed and correct 4–26 ms later; a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
+| Hang recovery | guilty job `-ETIMEDOUT` 723–763 ms after its submit (500 ms timeout + 200 ms progress probe + scheduling); innocent queued job replayed and correct, its submit-to-done time 4–26 ms longer than the guilty job's (two processes with different submit times; the gap mostly measures the test's own un-stall round trip, see `docs/results/faults.md`); a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
 
 Ranges are observed min–max values, not bounds, over the four full regressions of 2026-11-25 (R0–R3 in
 [docs/results/runs.md](docs/results/runs.md)). Each was `scripts/check-all.sh --clean` in a clean worktree: R0, R2 and
