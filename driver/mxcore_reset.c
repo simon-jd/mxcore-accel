@@ -41,7 +41,6 @@
  *     so nothing violates the dma_fence rules the deprecated drm_sched_resubmit_jobs()
  *     breaks. Resume the work queue.
  */
-#include <linux/barrier.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>

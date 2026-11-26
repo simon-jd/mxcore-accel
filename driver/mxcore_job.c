@@ -10,7 +10,6 @@
  * scheduler propagates that to the finished fence and frees the job (dropping the buffer
  * references) in free_job. Timeouts and device errors: mxcore_reset.c.
  */
-#include <linux/barrier.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
