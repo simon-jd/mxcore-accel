@@ -6,6 +6,11 @@
  * E2M1 elements, 1 byte E8M0 scale, 15 bytes zero): A is M rows x K/32 blocks, B is N columns x
  * K/32 blocks. C receives the row-major M x N binary32 result, little-endian. See
  * docs/device.md.
+ *
+ * Synchronisation is explicit: a job's completion is reported only by MXCORE_WAIT on the file
+ * that submitted it. Buffers carry no implicit fences (nothing is added to their reservation
+ * object), so a buffer exported with PRIME looks idle to dma-buf poll/sync while a job that
+ * writes it is still queued or running.
  */
 #ifndef _UAPI_DRM_MXCORE_ACCEL_H
 #define _UAPI_DRM_MXCORE_ACCEL_H
@@ -21,7 +26,11 @@ extern "C" {
 #define DRM_MXCORE_SUBMIT		0x02
 #define DRM_MXCORE_WAIT			0x03
 
-/* Allocate a buffer of at least @size bytes (max 64 MiB); returns a per-file handle. */
+/*
+ * Allocate a buffer of at least @size bytes (max 64 MiB); returns a per-file handle. The buffer
+ * is physically contiguous: without CMA or an IOMMU (as on the reference guest) a size above
+ * 4 MiB fails with -ENOMEM. One operand never needs more than 1 MiB.
+ */
 struct drm_mxcore_bo_create {
 	__u64 size;
 	__u32 handle;		/* out */
