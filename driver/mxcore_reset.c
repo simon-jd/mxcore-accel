@@ -84,69 +84,60 @@ static bool mxcore_job_finished(struct mxcore_job *job)
 	return true;
 }
 
-enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
+/* What the progress probe saw at a timeout. */
+enum mxcore_probe {
+	MXCORE_PROBE_HUNG,	/* no progress, not finished: reset */
+	MXCORE_PROBE_SLOW,	/* PROGRESS moved: give the job another period */
+	MXCORE_PROBE_FINISHED,	/* the job finished during the probe */
+};
+
+/*
+ * Slow, not hung: a slow backend (backend=rtl, a cycle-level model of the RTL) can take
+ * seconds for a large GEMM. If PROGRESS moves now, within a probe window, the device is still
+ * working through the ring; the job gets another timeout period, up to MXCORE_MAX_EXTENSIONS.
+ * Sampling now rather than comparing with a value from run_job matters: a job that made
+ * progress and then stalled must be reset at this timeout, not get one more period first. The
+ * window is polled and long enough (MXCORE_PROGRESS_PROBE_MS) that a backend thread the host
+ * deschedules for a while, or a job that finishes shortly after its timeout, is not taken for
+ * a hang.
+ */
+static enum mxcore_probe mxcore_probe_progress(struct mxcore_job *job)
 {
-	struct mxcore_job *job = to_mxcore_job(bad);
 	struct mxcore_dev *mx = job->mx;
+	u32 progress;
+	unsigned int waited;
+
+	if (READ_ONCE(mx->hw_err) || job->extensions >= MXCORE_MAX_EXTENSIONS)
+		return MXCORE_PROBE_HUNG;
+
+	progress = mx_rd(mx, MXCORE_PROGRESS);
+	for (waited = 0; waited < MXCORE_PROGRESS_PROBE_MS; waited += MXCORE_PROGRESS_POLL_MS) {
+		msleep(MXCORE_PROGRESS_POLL_MS);
+		if (mx_rd(mx, MXCORE_PROGRESS) != progress)
+			return MXCORE_PROBE_SLOW;
+		/* It may finish during the probe (PROGRESS stops moving then, too). */
+		if (mxcore_job_finished(job))
+			return MXCORE_PROBE_FINISHED;
+	}
+	return MXCORE_PROBE_HUNG;
+}
+
+/*
+ * Reset the device, fail the job at the ring head and replay the others (steps 2 and 3 above).
+ *
+ * Not drm_sched_stop()/drm_sched_start(): stop removes the callbacks from every unsignalled
+ * hardware fence and start then finishes those jobs with -ECANCELED, while we still have them
+ * on the ring and replay them. Only pausing the submit/free work keeps run_job and free_job
+ * out; every job keeps its hardware fence callback and finishes through it.
+ */
+static void mxcore_reset_and_replay(struct mxcore_dev *mx)
+{
 	struct mxcore_job *guilty;
 	LIST_HEAD(list);
 	u64 guilty_seq = 0;
 	u32 hw_err, replayed;
-	int err, idx;
+	int err;
 
-	atomic_inc(&mx->timeout_calls);
-
-	/*
-	 * Unplugged: mxcore_remove() already failed every hardware fence, so the job is about to
-	 * finish.
-	 */
-	if (!drm_dev_enter(&mx->drm, &idx))
-		return DRM_GPU_SCHED_STAT_NO_HANG;
-
-	if (mxcore_job_finished(job)) {
-		drm_dev_exit(idx);
-		return DRM_GPU_SCHED_STAT_NO_HANG;
-	}
-
-	/*
-	 * Slow, not hung: a slow backend (backend=rtl, a cycle-level model of the RTL) can take
-	 * seconds for a large GEMM. If PROGRESS moves now, within a probe window, the device is
-	 * still working through the ring; give the job another timeout period, up to
-	 * MXCORE_MAX_EXTENSIONS. Sampling now rather than comparing with a value from run_job
-	 * matters: a job that made progress and then stalled must be reset at this timeout, not
-	 * get one more period first. The window is polled and long enough
-	 * (MXCORE_PROGRESS_PROBE_MS) that a backend thread the host deschedules for a while, or a
-	 * job that finishes shortly after its timeout, is not taken for a hang.
-	 */
-	if (!READ_ONCE(mx->hw_err) && job->extensions < MXCORE_MAX_EXTENSIONS) {
-		u32 progress = mx_rd(mx, MXCORE_PROGRESS);
-		unsigned int waited;
-
-		for (waited = 0; waited < MXCORE_PROGRESS_PROBE_MS;
-		     waited += MXCORE_PROGRESS_POLL_MS) {
-			msleep(MXCORE_PROGRESS_POLL_MS);
-			if (mx_rd(mx, MXCORE_PROGRESS) != progress) {
-				job->extensions++;
-				atomic_inc(&mx->extensions);
-				drm_dev_exit(idx);
-				return DRM_GPU_SCHED_STAT_NO_HANG;
-			}
-			/* It may finish during the probe (PROGRESS stops moving then, too). */
-			if (mxcore_job_finished(job)) {
-				atomic_inc(&mx->probe_finished);
-				drm_dev_exit(idx);
-				return DRM_GPU_SCHED_STAT_NO_HANG;
-			}
-		}
-	}
-
-	/*
-	 * Not drm_sched_stop()/drm_sched_start(): stop removes the callbacks from every
-	 * unsignalled hardware fence and start then finishes those jobs with -ECANCELED, while we
-	 * still have them on the ring and replay them. Only pausing the submit/free work keeps
-	 * run_job and free_job out; every job keeps its hardware fence callback and finishes
-	 * through it.
-	 */
 	drm_sched_wqueue_stop(&mx->sched);
 
 	mutex_lock(&mx->ring_lock);
@@ -182,11 +173,44 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 			replayed);
 
 	drm_sched_wqueue_start(&mx->sched);
+}
+
+enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
+{
+	struct mxcore_job *job = to_mxcore_job(bad);
+	struct mxcore_dev *mx = job->mx;
+	int idx;
+
+	atomic_inc(&mx->timeout_calls);
+
+	/*
+	 * Unplugged: mxcore_remove() already failed every hardware fence, so the job is about to
+	 * finish.
+	 */
+	if (!drm_dev_enter(&mx->drm, &idx))
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+
+	if (!mxcore_job_finished(job)) {
+		switch (mxcore_probe_progress(job)) {
+		case MXCORE_PROBE_SLOW:
+			job->extensions++;
+			atomic_inc(&mx->extensions);
+			break;
+		case MXCORE_PROBE_FINISHED:
+			atomic_inc(&mx->probe_finished);
+			break;
+		case MXCORE_PROBE_HUNG:
+			mxcore_reset_and_replay(mx);
+			break;
+		}
+	}
+
 	drm_dev_exit(idx);
 	/*
-	 * NO_HANG makes drm_sched put @bad back on its pending list. If @bad was the guilty job
-	 * its hardware fence is signalled already and free_job runs for it; if it was innocent it
-	 * was replayed and finishes like any other job. Either way drm_sched restarts the timeout.
+	 * Always NO_HANG: it makes drm_sched put @bad back on its pending list. If @bad finished
+	 * or was the guilty job, its hardware fence is signalled already and free_job runs for
+	 * it; if it is still running, or was innocent and replayed, it finishes like any other
+	 * job. Either way drm_sched restarts the timeout.
 	 */
 	return DRM_GPU_SCHED_STAT_NO_HANG;
 }
