@@ -1,7 +1,8 @@
 # Fault handling results (Task 7)
 
-Linux 7.3.6 guest, QEMU 10.2.4 with the `mxcore-accel` device, run on 2026-11-25. The guest test sets device fault
-hooks (`x-fault-stall`, `x-fault-drop-irq`, `x-fault-delay-ms`) through `tests/guest/hostctl`, which forwards to
+Linux 7.3.6 guest, QEMU 10.2.4 with the `mxcore-accel` device, run on 2026-11-25 (local time, UTC-8; dates below
+are local unless they say UTC). The guest test sets device fault hooks (`x-fault-stall`, `x-fault-drop-irq`,
+`x-fault-delay-ms`, and since the fix run `x-fault-error`) through `tests/guest/hostctl`, which forwards to
 `scripts/qmp.py serve` on the host over the second serial port. The job timeout is `job_timeout_ms=500` (the default).
 
 ## How recovery works
@@ -43,11 +44,13 @@ does this:
 ## Results
 
 Source: run R2 in [runs.md](runs.md): `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean`
-in a clean worktree at `4533804` on 2026-11-25 (summary `out/wt1-check.log`, serial logs `out/wt1/serial-c-kasan.log`,
+in a clean worktree at `4533804` on 2026-11-25 local time (summary `out/wt1-check.log`, serial logs `out/wt1/serial-c-kasan.log`,
 `out/wt1/serial-c-kcsan.log`, `out/wt1/serial-rtl-kasan.log`; `out/` is git-ignored, runs.md keeps the result
 lines). All 13 guest tests passed in all three suites: C backend on the KASAN and the KCSAN kernel, RTL backend on
-the KASAN kernel. There were no KASAN, lockdep, kmemleak, WARN, hung-task or RCU-stall reports and no KCSAN reports
-in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the end of this section).
+the KASAN kernel. There were no KASAN, lockdep, kmemleak, WARN or RCU-stall reports and no KCSAN reports in driver,
+DRM or dma-fence code (this run had no KCSAN reports at all; see the end of this section). The guest kernel has no
+hung-task or soft-lockup detector (RR-m18, still open in `docs/review/fix-notes.md`), so `scripts/check-serial.sh`'s
+hung-task pattern cannot fire there; a hang shows up as a test's own timeout or `alarm()` instead.
 
 | Test | C, KASAN + lockdep + kmemleak | C, KCSAN | RTL, KASAN |
 |---|---|---|---|
@@ -59,21 +62,28 @@ in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the 
 | `test_stress_mixed` (60 s) | 6951 ok, 8 `-ETIMEDOUT`, 0 `-EIO`, 1133 abandoned; 45 kills, 21 stalls (5 of them >= 1000 ms), 36 IRQ-drop windows; 8 resets, 38 lost IRQs recovered; kmemleak clean | 6250 ok, 7 `-ETIMEDOUT`, 1032 abandoned; 21 stalls (5 >= 1000 ms); 8 resets, 38 lost IRQs | 2434 ok, 8 `-ETIMEDOUT`, 448 abandoned; 21 stalls (5 >= 1000 ms); 9 resets, 32 lost IRQs |
 | the 7 phase-1 tests | pass | pass | pass |
 
-That table is one run. Over the six full regressions R0-R5 in [runs.md](runs.md) (R0-R3 on 2026-11-25, R4 and R5 on
-2026-11-26 UTC; R1 is the round-2 recheck's run) the values ranged: `test_lost_irq` 500-509 ms (R5 sets 500, R3 sets
-509); guilty job 720-763 ms (R5 sets 720, R2 sets 763); replayed job's time 4-26 ms longer than the guilty job's
+That table is one run. Over the six full regressions R0-R5 in [runs.md](runs.md) (all on 2026-11-26 UTC, R0-R4 still
+on 2026-11-25 in the host's local time; R1 is the round-2 recheck's run) the values ranged: `test_lost_irq`
+500-509 ms (R5 sets 500, R3 sets 509); guilty job 720-763 ms (R5 sets 720, R2 sets 763); replayed job's time 4-26 ms longer than the guilty job's
 (R0 sets 4, R2 sets 26); `test_stall_inflight` 690-734 ms (R0 sets 690, R1 sets 734); stress 8-10 resets and 32-39
 lost IRQs per run (R2 sets 32 lost IRQs, R0 and R4 set 39; 10 resets in R1 and R4). R4's guilty jobs were `-EIO` at
 723, 726 and 729 ms. R5's were `-EIO` at 720, 724 and 722 ms. These are observed ranges, not bounds; the tests' own
-limits are 950 ms for `test_stall_inflight` and the stress assertions described below. Out-of-run values exist: the
-round-3 scratch run recorded a 3 ms replay gap (`docs/review/recheck.md`). R4 and R5 each logged 8 jobs on the ring
-in all three suites; the RTL cell above is what R2 logged, before the test waited for jobs on the ring.
+limits are 950 ms for `test_stall_inflight` and the stress assertions described below. Other full runs have a few
+values outside these ranges (a 3 ms replay gap in the round-3 recheck's run, a 3 ms `error_under_load` in the round-4
+acceptance run); [runs.md](runs.md) lists them under "Values outside the R0–R5 ranges". R4 and R5 each logged 8 jobs
+on the ring in all three suites; the RTL cell above is what R2 logged, before the test waited for jobs on the ring.
+Since the round-4 acceptance `test_kill_inflight` also requires the victim's unfinished jobs to be still on the ring
+and still held by the driver (ring list, job objects, buffers) after the victim has exited, then to complete with no
+reset, and `test_reset_while_waiting` requires both jobs on the ring
+before the reset.
 
 Those recovery times still hold while another process keeps submitting. In R5, `hang_under_load` failed the guilty
 job with `-EIO` at 722 ms (C/KASAN), 728 ms (C/KCSAN) and 722 ms (RTL), with 15 jobs pushed in the meantime, inside
-the test's 2000 ms limit. `error_under_load` failed it with `-EIO` at 9 ms, 4 ms and 12 ms, and `error_resets` rose
-by 1, inside the test's 500 ms limit. `hang_after_nohang` (a lost-interrupt no-hang, then a stall, while submits
-continued) failed it at 534 ms, 535 ms and 660 ms with 5 jobs pushed.
+the test's 2000 ms limit (measured from the guilty job's submit). `error_under_load` holds the guilty job with
+`x-fault-stall`, arms `x-fault-error` and releases the stall; the guilty job failed with `-EIO` 9 ms, 4 ms and 12 ms
+after the test asked the host for the release (so the time includes the `hostctl` round trip), and `error_resets` rose by 1, inside the test's 500 ms limit. `hang_after_nohang` (a
+lost-interrupt no-hang, then a stall, while submits continued) failed it at 534 ms, 535 ms and 660 ms with 5 jobs
+pushed.
 
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. Each
 `test_reset_while_waiting` time is one waiter process's own submit-to-done time; the two waiters submit at slightly
@@ -129,9 +139,10 @@ as `other` and the run passed.
   `-ETIMEDOUT` only ever means "not finished yet". The kernel log (`timed out: reset` vs `device error`) and the
   debugfs counters (`timeouts`, `resets`) still tell a hang from a device error. The R0-R3 rows above predate this
   and show `-ETIMEDOUT` for the guilty job. R4 and R5 show `-EIO` and 0 `-ETIMEDOUT` in each suite ([runs.md](runs.md)).
-- **Separate test scripts.** There are six fault test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
-  `test_stall_inflight.sh`, `test_pause_at_timeout.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of
-  one `test_faults.sh`, so each one passes or fails on its own in `tests/guest/list`.
+- **Separate test scripts.** There are nine fault test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
+  `test_stall_inflight.sh`, `test_pause_at_timeout.sh`, `test_hang_under_load.sh`, `test_error_under_load.sh`,
+  `test_hang_after_nohang.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of one `test_faults.sh`, so
+  each one passes or fails on its own in `tests/guest/list`.
 
 ## Limits
 

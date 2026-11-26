@@ -160,7 +160,7 @@ lines: R3 in `docs/results/runs.md`.
 | rtl-test | `checked 101283 mismatches 0 parse-errors 0`; 1,730 ns isolated / 936 ns streamed |
 | qtests | 6/6 C, 5/5 RTL |
 | guest suites | 13/13 ok in each of C/KASAN, C/KCSAN, RTL/KASAN; `MXCORE-TEST: PASS`; no splats; `kmemleak clean` 4x per run |
-| KCSAN | one report, `__synchronize_hardirq / handle_irq_event` (8250 `synchronize_irq` on serial close vs. the UART IRQ, which interrupted the idle task): core IRQ/serial code, listed as `other`, run passed. This is the race of recheck I-1 again, now classified correctly |
+| KCSAN | one report, `__synchronize_hardirq / handle_irq_event` (8250 `synchronize_irq` on serial close vs. the UART IRQ, which interrupted the idle task): core IRQ/serial code, listed as `other`, run passed. This is the race of round-2 recheck I-1 again, now classified correctly |
 | `test_pause_at_timeout` | 602 / 601 / 601 ms, status 0, resets +0, timeout handler +1, finished during probe +1 |
 | `test_stall_inflight` | 692 / 709 / 713 ms after the device stopped, 0 extensions |
 | `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 744 / 757 / 726 ms, replayed job ok 25 / 6 / 20 ms later |
@@ -175,7 +175,9 @@ and RTL/C 13× (README); those docs were updated in the commit after this run.
 
 R5 is `scripts/check-all.sh --clean` at `03bf083` (started 2026-11-26T16:10:08Z, finished 2026-11-26T16:21:21Z,
 `check-all: PASS`). Its result lines are the R5 section of `docs/results/runs.md`. The archive is
-the build host's R5 evidence archive.
+the build host's R5 evidence archive (outside the repository).
+RR-* are findings of `docs/review/refactor-review.md`; m-3 to m-7, C-1 and I-1 here are the round-3 recheck's
+(`docs/review/recheck.md` as committed in `ff8c7e6`), not the round-2 items of the same names further up.
 
 | Finding | Commit(s) | Test | Evidence |
 |---|---|---|---|
@@ -186,20 +188,20 @@ the build host's R5 evidence archive.
 | RR-m13 | `61e2427` | host element-order check in `make host-test` | R5 `PASS: 6000036 checks, 0 failures` |
 | RR-m18 (script part) | `8630945` | `scripts/test-check-serial.sh` | R5 `test-check-serial: PASS`. The guest kernel config is still open (below) |
 | RR-m19 | `715a5c1`, `b610925` | `uapi_negatives` | R5, each suite: `11 negative cases ok, minimum shape ok` |
-| m-3 | this commit | documentation | README and `docs/results/` say the ranges are observed min-max over R0-R5, not bounds, and that out-of-run values exist: 2,842 RTL jobs and a 3 ms replay gap in `docs/review/recheck.md` |
+| m-3 | `cd9053b` | documentation | README and `docs/results/` say the ranges are observed min-max over R0-R5, not bounds, and that out-of-run values exist. The round-4 acceptance moved the list of those values to `docs/results/runs.md`, "Values outside the R0–R5 ranges", and completed it |
 | m-4 | `66dc4e3` | `pause_at_timeout` | a late or cancelled timeout work now fails with that reason. R5 finished at 601 / 601 / 600 ms, handler +1, finished during probe +1, in all three suites |
 | m-5 | `8630945` | `scripts/test-check-serial.sh` | an open KCSAN report is classified when the next `BUG: KCSAN` header arrives. R5 `test-check-serial: PASS`. R5's C/KCSAN serial log has no `BUG: KCSAN` line |
 | m-6 | `9b71ce3`, `95bb322`, `03bf083`, `d1243be` | `scripts/test-guest-kmemleak.sh`; stress one reset per frozen long stall; `scripts/summarize-run.sh` | R5 `test-guest-kmemleak: PASS`. Each R5 stress line has 5 frozen long stalls and 5 resets before release. The R5 qtest blocks in `docs/results/runs.md` name `qtest-c.log` and `qtest-rtl.log` and keep `/x86_64/mxcore-accel/fault_error`. Host verdicts with digits, `check-*` and `skip` lines, and leading-FAIL per-case lines are kept (H3-WP06 review F1); the re-rendered R5 block in `docs/results/runs.md` is the evidence |
 
-C-1 (`2405ba2`) and I-1 (`72a9f3f`) were closed in the refactor. R5 still holds them: `test-doc-links: PASS` and
-`check-all: PASS`, and `kill_inflight` logged 8 jobs on the ring in all three suites.
+Round-3 C-1 (`2405ba2`) and I-1 (`72a9f3f`) were closed in the refactor. R5 still holds them: `test-doc-links: PASS`
+and `check-all: PASS`, and `kill_inflight` logged 8 jobs on the ring in all three suites.
 
 Still open, one reason each:
 
 | Finding | Why it stays open |
 |---|---|
 | RR-m1, RR-m36 | a per-file job cap or BO budget would change SUBMIT and BO_CREATE errors |
-| RR-m3 | WAIT on another file's seq returns 0 immediately; changing that is a uapi behaviour change |
+| RR-m3 | WAIT on another file's seq returns 0 immediately, and a WAIT restarted after a signal starts its relative `timeout_ns` again; changing either is a uapi behaviour change |
 | RR-m4 | fence-init form, lifetime-sensitive, practically unreachable wrap |
 | RR-m10 | C backend under BQL |
 | RR-m18 (kernel config) | the guest kernel still has no hung-task, soft-lockup or UBSAN detector |
@@ -208,3 +210,20 @@ Still open, one reason each:
 | RR-m37 | sparse is not in the devbox, and gcc does not check `__le32` |
 | RR-m40 | the guest has no `FAILSLAB` or `FAIL_PAGE_ALLOC` |
 | RR-m41 | QEMU is still built without ASan, UBSan or TSan |
+
+## Round 4: final acceptance
+
+The round-4 acceptance re-ran the whole gate from a clean worktree at `c3ccf15` (run A4 in `docs/results/runs.md`,
+`check-all: PASS`), reviewed the tree independently, had its own commits reviewed again, and fixed what it found:
+
+| Commit | What |
+|---|---|
+| `aebd477` | the docs named the run archives by an absolute path in the build host's home directory (its user name); now `<portfolio>/...`, and `scripts/test-no-host-paths.sh` in `make host-test` fails on such paths. Git history still holds them (commits `b394f8b`, `cd9053b`); removing them there needs a history rewrite before publishing, which is the owner's decision |
+| `5098efc` | `kill_inflight` (round-3 I-1) requires the victim's jobs to be still on the ring after the victim exited, then to complete with no reset; `reset_while_waiting` requires both jobs on the ring before the reset. Mutants that let the jobs drain before the kill, or bring the second job in after the reset, fail the new tests and pass the old ones |
+| `2588def` | `check-all.sh` fails when the RTL guest suite or the RTL qtests ran on another backend |
+| `c30becf` | the `job_timeout_ms` description names the drm_sched timeout and the probe again (RR-m33 had regressed), `docs/design.md` explains the two triggers, and `docs/review/refactor.md`'s RR-m33 row notes the regression |
+| `63c7c08`, `67988ec` | doc corrections: out-of-range values from other runs collected in `docs/results/runs.md` with the A4 block; run dates and R1's provenance; `error_under_load`'s start point; the nine fault scripts and the missing hung-task detector in `faults.md`; what `gemm_extremes` cannot see; host RTL ranges, without a value whose log was not kept; `x-fault-stall` across reset and the RCiEP in `device.md`; H1 described in the README requirements and `docs/design.md` in its doc list; round labels, m-3's commit and RR-m3's restart half in this file |
+| the commit that adds this table | from the review of the commits above: `kill_inflight` holds the bystander back and also requires the driver to still hold the victim's unfinished jobs (ring list, job objects, buffers) after the victim exited; the `job_timeout_ms` text and `design.md` say that a device error or used-up extensions reset without the probe, that the probe runs to its end, and when the watchdog clock starts; `test-no-host-paths.sh` also catches a user name at the end of a path and in files under hidden tool directories; the C qtest step pins `MXCORE_QTEST_BACKEND` empty; corrected numbers and round-3 citations |
+
+The Minor findings the acceptance left open are listed in its report, which is `docs/review/recheck.md` once the
+round is recorded (the round-3 report is kept as `docs/review/recheck-round3.md` then).

@@ -19,18 +19,21 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | 256×256×4096 GEMM, submit to done | first run per suite: 337–870 ms with C (KASAN and KCSAN kernels), 8.2–10.5 s with RTL (13–24× C on the same kernel and run), always bit-exact (host under load, see below) |
 | 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–8,110 jobs ok with C, 2,434–2,858 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
 | Hang recovery | guilty job failed (`-ETIMEDOUT` in R0–R3; `-EIO` since the refactor, see `docs/results/faults.md`) 720–763 ms after its submit (500 ms timeout + 200 ms progress probe + scheduling); innocent queued job replayed and correct, its submit-to-done time 4–26 ms longer than the guilty job's (two processes with different submit times; the gap mostly measures the test's own un-stall round trip, see `docs/results/faults.md`); a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
-| Recovery while other processes submit | `hang_under_load`: guilty `-EIO` at 722–728 ms with 15 jobs pushed (test limit 2000 ms); `error_under_load`: guilty `-EIO` at 4–12 ms, error resets +1 (test limit 500 ms). R5, all three suites |
+| Recovery while other processes submit | `hang_under_load`: guilty `-EIO` 722–728 ms after its submit with 15 jobs pushed (test limit 2000 ms); `error_under_load`: guilty `-EIO` 4–12 ms after the test asks the host to release the stall holding it into an injected device error (the time includes that request's round trip), error resets +1 (test limit 500 ms). R5, all three suites |
 | Shared BO, uapi negatives, extreme GEMM | `shared_bo_offsets` bit-exact, two submits at non-zero offsets; `uapi_negatives` 11 rejected cases and a bit-exact minimum shape; `gemm_extremes` bit-exact on C and RTL (NaN, Inf, subnormal, `negzero 0`, `zero_from_negzero 1`). R5 |
 
 Ranges are observed min–max values, not bounds, over the six full regressions R0–R5 in
-[docs/results/runs.md](docs/results/runs.md) (R0–R3 on 2026-11-25, R4 and R5 on 2026-11-26 UTC). Each was
-`scripts/check-all.sh --clean` in a clean worktree: R0, R2, R3, R4 and R5 with
-`env MXCORE_SOURCES=<main checkout>/third_party`, and R1, the round-2 recheck's run at `ebfb339`, with sources
-fetched from the network. The logs (`out/`) are git-ignored and stay on the machine that ran them;
-`docs/results/runs.md` keeps their result lines. The host was shared with other work (load average 14–39 on R0–R3;
-R4's 1-minute load average, sampled every 30 s, was 2.32–39.40, and R5's was 2.84–37.78), so wall times vary from
-run to run and are slower than on an idle host. The pass/fail results do not depend on it. Out-of-run values exist:
-the round-3 scratch run recorded 2,842 RTL jobs and a 3 ms replay gap (`docs/review/recheck.md`).
+[docs/results/runs.md](docs/results/runs.md) (all on 2026-11-26 UTC; R0–R4 were still on 2026-11-25 in the host's
+UTC−8 local time). Each was `scripts/check-all.sh --clean` in a clean worktree: R0, R2, R3, R4 and R5
+with `env MXCORE_SOURCES=<main checkout>/third_party` and passing, and R1, the round-2 recheck's run at `ebfb339`,
+with sources fetched from the network. R1's C/KCSAN step failed although its guest tests all passed, because the
+KCSAN filter blamed the driver for a core IRQ race (fixed since); the reviewer then ran the RTL suite and a second
+C/KCSAN run by hand, and both passed. The logs (`out/`) are git-ignored and stay on the machine that ran them;
+`docs/results/runs.md` keeps their result lines. The host was shared with other work (load average 14–39 on R0–R3; R4's 1-minute load average, sampled every 30 s, was 2.32–39.40, and R5's
+was 2.84–37.78), so wall times vary from run to run and are slower than on an idle host. The pass/fail results do
+not depend on it. Other full runs that passed have some timing and throughput values outside these ranges (for
+example an RTL/C ratio of 9.9× and 2,990 RTL stress jobs); runs.md lists them under
+[Values outside the R0–R5 ranges](docs/results/runs.md#values-outside-the-r0r5-ranges).
 
 The run that sets each bound: C first-run max GEMM 337.4 ms (R0) and 870.1 ms (R1); RTL first-run 8,244.3 ms (R4)
 and 10,451.2 ms (R2); RTL/C on that pair 13× (R3) and 24× (R0); stress jobs 5,247 (R1) and 8,110 (R4) with C,
@@ -58,7 +61,9 @@ fences (the driver adds nothing to their reservation objects; see the uapi heade
 - Network access for the first fetch (QEMU from gitlab.com, Linux from cdn.kernel.org), the devbox image build, and
   the meson subprojects that QEMU's build downloads.
 - H1's repository, checked out as `mxcore` next to this repository's main checkout or pointed to by `$MXCORE_H1`, and
-  containing commit `3e73790` (see `docs/versions.md`). It is only read, through git.
+  containing commit `3e73790` (see `docs/versions.md`). It is only read, through git. H1 is the author's separate
+  `mxcore` project: the `mx_dot` RTL that the RTL backend Verilates, and the Python reference model whose test
+  vectors give the independent expected values. `scripts/check-all.sh` needs it.
 
 ## Try it
 
@@ -82,6 +87,7 @@ scripts/build-guest-tests.sh && scripts/build-initramfs.sh kasan && scripts/run-
 ## Docs
 
 - `docs/device.md`: the device interface and behaviour.
+- `docs/design.md`: the driver's ring-head hang watchdog and how it triggers recovery.
 - `docs/results/faults.md`: timeouts, reset, replay and crash cleanup, with results.
 - `docs/results/backends.md`: C vs RTL timing.
 - `docs/review/phase1.md`, `docs/review/final.md`, `docs/review/refactor.md`: reviews.

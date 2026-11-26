@@ -22,7 +22,7 @@ y when `PCI_DEVICES` is set.
 | Vendor / device | `0x1234` / `0x11f7` |
 | Revision | 1 |
 | Class | `0x0b40` (processor, co-processor) |
-| Type | PCI Express endpoint (`pcie_endpoint_cap_init` at 0x80 when on a PCIe bus; q35 root bus is fine) |
+| Type | PCI Express endpoint (`pcie_endpoint_cap_init` at 0x80 when on a PCIe bus). On the q35 root bus, where every test puts it, QEMU makes it a Root Complex Integrated Endpoint; behind a root port it is a plain endpoint |
 | BAR0 | 4 KiB MMIO registers (below) |
 | BAR2 | MSI-X table + PBA, 1 vector; no INTx |
 
@@ -64,7 +64,7 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 - One MSI-X vector; DONE raised per descriptor completed while IRQ_MASK.DONE is set.
 - Fault hooks (QOM properties, set with `qom-set` over QMP, for tests only): `x-fault-delay-ms` (delay each
   completion), `x-fault-drop-irq` (complete without raising the interrupt), `x-fault-stall` (stop processing until
-  cleared or reset), `x-fault-error` (the next descriptor that starts fails with a chosen error code; one-shot).
+  cleared; a reset leaves it set), `x-fault-error` (the next descriptor that starts fails with a chosen error code; one-shot).
 
 ## Behaviour details (decisions made in the model)
 

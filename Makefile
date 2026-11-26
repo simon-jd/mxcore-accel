@@ -10,6 +10,7 @@ host-test: $(HOSTB)/test_mxdot_ref $(HOSTB)/mxdot_tool
 	scripts/test-check-serial.sh
 	scripts/test-guest-kmemleak.sh
 	scripts/test-doc-links.sh
+	scripts/test-no-host-paths.sh
 	scripts/test-fetch-sources.sh
 	scripts/test-h1-checks.sh
 	scripts/test-judge-run.sh
