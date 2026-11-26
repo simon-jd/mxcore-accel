@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -372,6 +373,78 @@ static void test_multi(void)
         die("device completed %" PRIu64 " descriptors, want %d", done1 - done0, MP_PROCS * MP_JOBS);
     printf("multi: %d processes x %d jobs ok, completed seq %" PRIu64 " -> %" PRIu64 "\n", MP_PROCS, MP_JOBS,
            done0, done1);
+}
+
+/*
+ * threads: several threads SUBMIT and WAIT on one fd at once, with jobs queued up behind x-fault-delay-ms, so
+ * that their SUBMITs prune the file's fence table concurrently (RR-C3). A regression net for a narrow race: it
+ * cannot force it, but KASAN reports it if it hits.
+ */
+#define TH_THREADS 4
+#define TH_SECONDS 10
+
+struct th_worker {
+    pthread_t tid;
+    int fd;
+    const struct mxcase *cs;
+    uint64_t jobs;
+};
+
+static void *threads_worker(void *arg)
+{
+    struct th_worker *w = arg;
+    struct gemm g;
+    uint64_t seq[GEMM_MAX_C];
+    gemm_new(w->fd, w->cs, GEMM_MAX_C, &g);    /* this thread's own C buffers */
+    double end = now_ms() + TH_SECONDS * 1e3;
+    while (now_ms() < end) {
+        for (int i = 0; i < GEMM_MAX_C; i++) {
+            memset(g.c[i].map, 0xA5, w->cs->c_len);
+            seq[i] = gemm_submit(w->fd, &g, i);
+            int st = i % 4 == 3 ? wait_seq(w->fd, seq[i], SEC_NS(10)) : 0;
+            if (st)
+                die("job seq %" PRIu64 ": status %d", seq[i], st);
+        }
+        for (int i = 0; i < GEMM_MAX_C; i++) {
+            int st = wait_seq(w->fd, seq[i], SEC_NS(10));
+            if (st)
+                die("job seq %" PRIu64 ": status %d", seq[i], st);
+            check_c(w->cs, g.c[i].map, "threads");
+        }
+        w->jobs += GEMM_MAX_C;
+    }
+    gemm_close(w->fd, &g);
+    return NULL;
+}
+
+static void test_threads(void)
+{
+    struct mxcase cs;
+    struct th_worker w[TH_THREADS];
+    load_case("small", &cs);
+    uint64_t bos0 = reg("bos"), done0 = reg("DONE_SEQ_LO"), jobs = 0;
+    int fd = open_node();
+    alarm(TH_SECONDS + 60);     /* a hang kills us with SIGALRM */
+
+    hostctl("qom-set x-fault-delay-ms 2");     /* each job holds the device 2 ms: the submits queue up */
+    for (int i = 0; i < TH_THREADS; i++) {
+        w[i] = (struct th_worker){ .fd = fd, .cs = &cs };
+        int r = pthread_create(&w[i].tid, NULL, threads_worker, &w[i]);
+        if (r)
+            die("pthread_create: %s", strerror(r));
+    }
+    for (int i = 0; i < TH_THREADS; i++) {
+        pthread_join(w[i].tid, NULL);
+        jobs += w[i].jobs;
+    }
+    hostctl("qom-set x-fault-delay-ms 0");
+    close(fd);
+    expect_quiescent("threads", bos0);
+    uint64_t done1 = reg("DONE_SEQ_LO");
+    if (done1 - done0 != jobs)
+        die("device completed %" PRIu64 " descriptors, want %" PRIu64, done1 - done0, jobs);
+    printf("threads: %d threads on one fd for %d s, %" PRIu64 " jobs ok and bit-exact, completed seq %" PRIu64
+           " -> %" PRIu64 "\n", TH_THREADS, TH_SECONDS, jobs, done0, done1);
 }
 
 static void test_bad(void)
@@ -965,6 +1038,8 @@ static const struct test {
       "one GEMM from /tests/cases/max.bin, bit-exact" },
     { "multi", 0, test_multi,
       "4 processes x 16 queued submits, all correct, all seqs completed" },
+    { "threads", 0, test_threads,
+      "4 threads submit and wait on one fd for 10 s with jobs queued, all correct, all seqs completed" },
     { "bad", 0, test_bad,
       "every invalid submit -> -EINVAL/-ENOENT and no device activity" },
     { "close_queued", 0, test_close_queued,
