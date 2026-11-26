@@ -297,7 +297,7 @@ static void run_one(int fd, const char *name)
     uint64_t ext0 = reg("extensions"), resets0 = reg("resets");
     double t0 = now_ms();
     uint64_t seq = gemm_submit(fd, &g, 0);
-    /* 60 s: the RTL backend needs ~8 s for the max case (the driver extends its timeout while PROGRESS moves) */
+    /* 60 s: the RTL backend needs 9-11 s for the max case (the driver extends its timeout while PROGRESS moves) */
     int st = wait_seq(fd, seq, SEC_NS(60));
     double dt = now_ms() - t0;
     if (st)
