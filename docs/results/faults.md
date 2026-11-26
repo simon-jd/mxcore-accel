@@ -41,24 +41,32 @@ does this:
 
 ## Results
 
-Source: `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean` in a clean worktree at
-`c43373e` on 2026-11-25 (the recheck-fix regression, summary `out/fix-wt-check.log`). All 13 guest
-tests passed in all three suites: C backend on the KASAN and the KCSAN kernel, RTL backend on the KASAN kernel. There
-were no KASAN, lockdep, kmemleak, WARN, hung-task or RCU-stall reports and no KCSAN reports in driver, DRM or dma-fence code (see the end of this section). Serial logs:
-`out/serial-c-kasan.log`, `out/serial-c-kcsan.log`, `out/serial-rtl-kasan.log`.
+Source: run R2 in [runs.md](runs.md): `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean`
+in a clean worktree at `4533804` on 2026-11-25 (summary `out/wt1-check.log`, serial logs `out/wt1/serial-c-kasan.log`,
+`out/wt1/serial-c-kcsan.log`, `out/wt1/serial-rtl-kasan.log`; `out/` is git-ignored, runs.md keeps the result
+lines). All 13 guest tests passed in all three suites: C backend on the KASAN and the KCSAN kernel, RTL backend on
+the KASAN kernel. There were no KASAN, lockdep, kmemleak, WARN, hung-task or RCU-stall reports and no KCSAN reports
+in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the end of this section).
 
 | Test | C, KASAN + lockdep + kmemleak | C, KCSAN | RTL, KASAN |
 |---|---|---|---|
-| `test_lost_irq` | recovered after 503 ms without a reset, next 4 jobs in 0 ms | 501 ms, next 4 in 0 ms | 504 ms, next 4 in 0 ms |
-| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 723 ms, replayed job ok at 727 ms | 727 ms / 741 ms | 724 ms / 734 ms |
-| `test_stall_inflight` | reset 713 ms after the device stopped, 0 extensions | 690 ms, 0 | 717 ms, 0 |
-| `test_pause_at_timeout` | job without progress for 100 ms at its timeout finished at 600 ms, status 0, 0 resets | same | same |
+| `test_lost_irq` | recovered after 507 ms without a reset, next 4 jobs in 1 ms | 503 ms, next 4 in 2 ms | 504 ms, next 4 in 2 ms |
+| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 725 ms, replayed job ok at 737 ms | 763 ms / 781 ms | 725 ms / 751 ms |
+| `test_stall_inflight` | reset 710 ms after the device stopped, 0 extensions | 731 ms, 0 | 701 ms, 0 |
+| `test_pause_at_timeout` | job without progress for 100 ms at its timeout finished at 600 ms, status 0, 0 resets; timeout handler +1, finished during the probe +1 | same (601 ms) | same (601 ms) |
 | `test_kill_inflight` | victim killed with 8 jobs on the ring, bystander ok, kmemleak clean | same | same |
-| `test_stress_mixed` (60 s) | 7938 ok, 7 `-ETIMEDOUT`, 0 `-EIO`, 1209 abandoned; 45 kills, 21 stalls (7 of them >= 800 ms), 36 IRQ-drop windows; 8 resets, 38 lost IRQs recovered; kmemleak clean | 7116 ok, 9 `-ETIMEDOUT`, 1144 abandoned; 22 stalls (8 >= 800 ms); 9 resets, 39 lost IRQs | 2704 ok, 7 `-ETIMEDOUT`, 470 abandoned; 21 stalls (7 >= 800 ms); 9 resets, 36 lost IRQs |
+| `test_stress_mixed` (60 s) | 6951 ok, 8 `-ETIMEDOUT`, 0 `-EIO`, 1133 abandoned; 45 kills, 21 stalls (5 of them >= 1000 ms), 36 IRQ-drop windows; 8 resets, 38 lost IRQs recovered; kmemleak clean | 6250 ok, 7 `-ETIMEDOUT`, 1032 abandoned; 21 stalls (5 >= 1000 ms); 8 resets, 38 lost IRQs | 2434 ok, 8 `-ETIMEDOUT`, 448 abandoned; 21 stalls (5 >= 1000 ms); 9 resets, 32 lost IRQs |
 | the 7 phase-1 tests | pass | pass | pass |
 
+That table is one run. Over all full regressions of 2026-11-25 (R0-R3 in runs.md, and the recheck's run R1) the
+values ranged: `test_lost_irq` 501-508 ms; guilty job 723-763 ms, replayed job 4-26 ms after it; `test_stall_inflight`
+690-734 ms; stress 8-10 resets and 32-39 lost IRQs per run. These are observed ranges, not bounds; the tests' own
+limits are 950 ms for `test_stall_inflight` and the stress assertions described below.
+
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. The host was shared
-with other work (load average about 15–25), which widens the replay times.
+with other work (load average 14-37 across those runs), which widens the replay times. Since the round-2 recheck
+(m-4) the stress test counts stalls >= 1000 ms as long (500 ms timeout + 200 ms probe + 300 ms host slack) and
+requires a reset and an `-ETIMEDOUT` when there was one; R0 and R1 used 800 ms (7 long stalls per run).
 
 The stress test checks every job that returns status 0 against the C reference, bit for bit. At the end it requires
 that no jobs are in flight, the BO count is back to its starting value, `STATUS` and `ERROR_CODE` are 0, and a

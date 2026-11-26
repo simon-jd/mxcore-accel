@@ -28,25 +28,30 @@ against a host-double oracle (`make host-test`). With `backend=rtl` the same gue
 ## Wall time per GEMM
 
 Measured in the guest (KVM, KASAN+lockdep kernel) from the submit ioctl to the wait returning, as printed by
-`mxgemm_test small|max`. Source: `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean` in a clean worktree at
-`c43373e` on 2026-11-25, logs `out/serial-c-kasan.log` and `out/serial-rtl-kasan.log`. The host was shared with other
-work (load average about 15–25), so all times below are host-dependent and vary from run to run.
+`mxgemm_test small|max`. The table is one run, R2 in [runs.md](runs.md) (`env MXCORE_SOURCES=<main checkout>/third_party
+scripts/check-all.sh --clean` in a clean worktree at `4533804` on 2026-11-25, logs `out/wt1/serial-c-kasan.log` and
+`out/wt1/serial-rtl-kasan.log`, git-ignored). The host was shared with other work (load average about 35), so all
+times below are host-dependent; the line under the table gives the range over all runs that day.
 
 | GEMM (M×N×K) | Blocks | C | RTL | RTL / C |
 |---|---|---|---|---|
-| 4×4×64 (`small`) | 32 | 0.5 ms | 1.3 ms | 3× |
-| 256×256×4096 (`max`), first run | 8,388,608 | 372.2 ms | 9,037.7 ms (17 timeout extensions) | 24× |
-| 256×256×4096 (`max`), after the 60 s stress | 8,388,608 | 338.2 ms | 9,100.0 ms (17 timeout extensions) | 27× |
+| 4×4×64 (`small`) | 32 | 0.4 ms | 2.8 ms | 7× |
+| 256×256×4096 (`max`), first run | 8,388,608 | 722.4 ms | 10,451.2 ms (20 timeout extensions) | 14× |
+| 256×256×4096 (`max`), after the 60 s stress | 8,388,608 | 356.1 ms | 10,344.8 ms (20 timeout extensions) | 29× |
+
+Range over the KASAN-kernel runs of 2026-11-25 (R0, R1, R2, R3 in [runs.md](runs.md)): `small` 0.4–0.5 ms C,
+0.4–2.8 ms RTL; `max` first run 372–722 ms C, 9,038–10,451 ms RTL (17–20 extensions); `max` after the stress
+338–786 ms C, 9,100–10,345 ms RTL. At a few ms, `small` is mostly scheduling noise on a loaded host.
 
 The small case is dominated by the device's fixed virtual-time cost (1 µs + 2 ns per block) and the interrupt
-path. For the max case the RTL backend costs about 1.1 µs per block. On the host, `mxdot_tool --rtl` (`make rtl-test`)
+path. For the max case the RTL backend costs about 1.1–1.25 µs per block. On the host, `mxdot_tool --rtl` (`make rtl-test`)
 costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle) and 1.7–2.7 µs per isolated call
-(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25: 1,012 / 2,183 ns in the run above
+(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25: 955 / 1,766 ns in R2 (`out/wt1/check/rtl-test.log`), 1,012 / 2,183 ns in R0
 (`out/rtl-test-fix-wt.log`), 1,234 / 2,676 ns in the recheck's `make rtl-test`, 920 / 1,706 ns on a less loaded host
 (`out/rtl-test-3e73790.log`).
 
-Stress throughput (60 s of mixed jobs with fault injection, same fault schedule for both) was 7,938 jobs completed
-with C and 2,704 with RTL; 8 and 9 resets.
+Stress throughput (60 s of mixed jobs with fault injection, same fault schedule for both) was 6,951 jobs completed
+with C and 2,434 with RTL in R2; 8 and 9 resets (range over the day: 5,247–7,938 C, 2,434–2,704 RTL, 8–10 resets).
 
 ## What the RTL speed forced
 
@@ -58,7 +63,7 @@ weakening hang detection:
 2. **Driver.** When a timeout fires, `timedout_job` polls `PROGRESS` (and the job's completion) every 10 ms for up to 200 ms. If it moved, the
    handler returns `NO_HANG` and the job gets another period, up to 120 periods (about 60 s); debugfs counts these as
    `extensions`. A job on a device that has stopped making progress is reset at the first timeout after it stopped
-   plus the probe (`test_stall_inflight`: 690–717 ms). The probe is long enough that a backend thread descheduled by a
+   plus the probe (`test_stall_inflight`: 690–734 ms over the runs in runs.md). The probe is long enough that a backend thread descheduled by a
 loaded host, or a job that finishes shortly after its timeout, is not reset (`test_pause_at_timeout`). In both suites `reset_waiting`,
    `lost_irq` and `stress` behave the same as with C. With RTL the max GEMMs finished without a reset, so the
    extensions did their job.

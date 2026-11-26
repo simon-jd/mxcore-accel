@@ -16,15 +16,16 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | QEMU qtests | 6/6 with C, 5/5 with RTL (fault-timing test is C only) |
 | Guest suite: KASAN + lockdep + kmemleak kernel | 13/13 with C, 13/13 with RTL; no splats, no leaks |
 | Guest suite: KCSAN kernel | 13/13, no KCSAN reports in driver, DRM or dma-fence code |
-| 256×256×4096 GEMM, submit to done | 372 ms with C, 9.0 s with RTL (24×), both bit-exact (host under load, see below) |
-| 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 7,938 jobs ok with C, 2,704 with RTL; 8–9 resets and 36–39 lost IRQs recovered per run, all checks bit-exact |
-| Hang recovery | guilty job `-ETIMEDOUT` at ~725 ms (500 ms timeout + 200 ms progress probe), innocent queued job replayed and correct 4–14 ms later; a job that stalls mid-flight is reset 690–717 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
+| 256×256×4096 GEMM, submit to done | first run per suite: 337–870 ms with C (KASAN and KCSAN kernels), 9.0–10.5 s with RTL (14–24× C on the same kernel and run), always bit-exact (host under load, see below) |
+| 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–7,938 jobs ok with C, 2,434–2,704 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
+| Hang recovery | guilty job `-ETIMEDOUT` at 723–763 ms (500 ms timeout + 200 ms progress probe + scheduling), innocent queued job replayed and correct 4–26 ms later; a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
 
-Guest and qtest numbers come from `scripts/check-all.sh --clean` run in a clean worktree on 2026-11-25 at `c43373e`
-(`env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean`; summary `out/fix-wt-check.log`, serial
-logs `out/serial-c-kasan.log`, `out/serial-c-kcsan.log`, `out/serial-rtl-kasan.log`). The host was shared with other
-work (load average about 15–25 around that run), so wall times vary from run to run and are slower than on an idle
-host. The pass/fail results do not depend on it.
+Ranges are min–max over every full regression on 2026-11-25 (R0–R3 in [docs/results/runs.md](docs/results/runs.md),
+each `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean` in a clean worktree, plus the
+recheck's run at `ebfb339`), not bounds. The logs (`out/`) are git-ignored and stay on the machine that ran them;
+`docs/results/runs.md` keeps their result lines. The host was shared with other work (load average 14–37 across
+those runs), so wall times vary from run to run and are slower than on an idle host. The pass/fail results do not
+depend on it.
 
 ## Ours vs reused
 
