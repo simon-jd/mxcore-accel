@@ -887,22 +887,42 @@ static void test_kill_inflight(void)
     }
     /* Only the victim has submitted so far: every seq up to hw_seq is one of its jobs. */
     uint64_t victim_last = reg("hw_seq");
+    int go[2];
+    if (pipe(go))
+        die("pipe");
+    /* The bystander waits until the checks right after the kill are done, so they see only the victim's jobs. */
     pid_t by = fork_child();
-    if (!by)
+    if (!by) {
+        close(go[1]);
+        if (read(go[0], &c, 1) != 1)
+            die("bystander: no go");
         kill_bystander(&cs);
+    }
+    close(go[0]);
     kill(victim, SIGKILL);
     int ws;
     if (waitpid(victim, &ws, 0) < 0 || !WIFSIGNALED(ws))
         die("victim not killed");
     /*
      * The victim has exited, and its exit released its file before waitpid returned. Its jobs the device has not
-     * finished are on the ring without their process: the path under test. They must still run to completion on
-     * the device (no reset) and then be freed.
+     * finished (seqs above COMPLETED_SEQ, up to victim_last) are on the ring without their process: the path under
+     * test. The driver must still hold each of them (on its ring list, as a job object, with its C buffer and the
+     * shared A and B) until it completes on the device with no reset. The driver's counters are read before
+     * COMPLETED_SEQ, so a completion in between only loosens the bound.
      */
+    uint64_t ring_exit = reg("inflight"), jobs_exit = reg("jobs"), bos_exit = reg("bos");
     uint64_t done_exit = done_seq();
     if (done_exit >= victim_last)
         die("every victim job finished before the victim exited (COMPLETED_SEQ %" PRIu64 ", victim's last seq %"
             PRIu64 "): the kill found no job on the ring", done_exit, victim_last);
+    uint64_t left = victim_last - done_exit;
+    if (ring_exit < left || jobs_exit < left || bos_exit < bos0 + 2 + left)
+        die("the driver let go of the victim's %" PRIu64 " unfinished jobs (inflight %" PRIu64 ", jobs %" PRIu64
+            ", bos +%" PRIu64 "; want >= %" PRIu64 ", >= %" PRIu64 ", >= +%" PRIu64 ")", left, ring_exit, jobs_exit,
+            bos_exit - bos0, left, left, 2 + left);
+    if (write(go[1], "x", 1) != 1)
+        die("pipe write");
+    close(go[1]);
     if (waitpid(by, &ws, 0) < 0 || !WIFEXITED(ws) || WEXITSTATUS(ws))
         die("bystander failed after the kill");
     hostctl("qom-set x-fault-delay-ms 0");
@@ -911,9 +931,9 @@ static void test_kill_inflight(void)
     if (done_end < victim_last || resets)
         die("the victim's jobs on the ring did not complete on the device (COMPLETED_SEQ %" PRIu64 ", want >= %"
             PRIu64 "; resets +%" PRIu64 ")", done_end, victim_last, resets);
-    printf("kill_inflight: killed with %" PRIu64 " jobs on the ring (still there after the victim exited, then "
-           "completed; %" PRIu64 " seen before the kill), bystander ok, device completed %" PRIu64
-           " descriptors, everything freed\n", victim_last - done_exit, inflight, done_end - done0);
+    printf("kill_inflight: killed with %" PRIu64 " jobs on the ring (still held by the driver after the victim "
+           "exited, then completed; %" PRIu64 " seen before the kill), bystander ok, device completed %" PRIu64
+           " descriptors, everything freed\n", left, inflight, done_end - done0);
 }
 
 /* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */

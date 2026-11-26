@@ -4,6 +4,7 @@
 # succeeds at once and the stub run-vm.sh writes the serial log. Usage: scripts/test-check-all.sh (part of make host-test)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+unset MXCORE_QTEST_BACKEND MXCORE_DEVICE NO_BITEXACT   # devbox/run.sh forwards the caller's MXCORE_* variables
 mkdir -p build
 T="$(mktemp -d "$PWD/build/test-check-all.XXXXXX")"
 trap 'rm -rf "$T"' EXIT

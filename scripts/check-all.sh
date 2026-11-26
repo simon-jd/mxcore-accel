@@ -43,7 +43,7 @@ step ref-vs-h1          scripts/check-ref-vs-h1.sh
 step rtl-backend        rtl-backend/build.sh
 step rtl-test           devbox/run.sh make rtl-test
 step qemu               scripts/build-qemu.sh
-step qtest-c            scripts/run-qtests.sh
+step qtest-c            env MXCORE_QTEST_BACKEND= scripts/run-qtests.sh
 step qtest-rtl          env MXCORE_QTEST_BACKEND=rtl scripts/run-qtests.sh
 step kernel-kasan       scripts/build-kernel.sh kasan
 step kernel-kcsan       scripts/build-kernel.sh kcsan
