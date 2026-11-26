@@ -621,11 +621,14 @@ test-check-serial: PASS
 test-guest-kmemleak: PASS
 test-doc-links: PASS
 test-fetch-sources: PASS
+skip rtl-test-no-h1: no build/rtl-backend/libmxdot_rtl.so (built by rtl-backend/build.sh)
+test-h1-checks: PASS
 test-judge-run: PASS
 test-check-all: PASS
 test-pins: PASS
 test-build-qemu: PASS
 test-guest-list: PASS
+check-kernel-style: PASS (7 files, checkpatch --strict clean)
 
 qtest-c.log:
 ok 1 /x86_64/mxcore-accel/ids_and_defaults
@@ -657,6 +660,7 @@ ok 11 /x86_64/mxcore-accel/irq_unmask_pending
 ok 12 /x86_64/mxcore-accel/fault_error
 
 ref-vs-h1.log:
+check-ref-vs-h1: 2 file(s), H1 commit 3e73790
 checked 101276 mismatches 0 parse-errors 0
 
 rtl-test.log:
@@ -775,6 +779,7 @@ stress: kmemleak clean
 MXCORE-TEST: PASS
 ```
 
+The block above is the output of `scripts/summarize-run.sh` at d1243be17c04523fdb676597d71d8df7f9b86de9 on the archived R5 logs (out/check/*.log and out/serial-*.log inside r5-out.tar.xz, plus r5-check-all.log), without rerunning R5. The archived r5-summary.md is the 03bf083 rendering and is unchanged. It differs from the block above only by these four added lines: `skip rtl-test-no-h1: no build/rtl-backend/libmxdot_rtl.so (built by rtl-backend/build.sh)`, `test-h1-checks: PASS`, `check-kernel-style: PASS (7 files, checkpatch --strict clean)`, and `check-ref-vs-h1: 2 file(s), H1 commit 3e73790`.
 
 R5 started at 2026-11-26T16:10:08Z and finished at 2026-11-26T16:21:21Z. The 1-minute load average, from `/proc/loadavg` sampled every 30 s, was 2.84-37.78 over 23 samples. R5's C/KCSAN serial log has no `BUG: KCSAN` line. The archive is the build host's R5 evidence archive:
 
