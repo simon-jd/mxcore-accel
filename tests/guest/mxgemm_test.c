@@ -42,6 +42,11 @@
 static const char *test_name = "mxgemm_test";
 static char **test_args;    /* the test's arguments (after its name) */
 
+/* A forked child's die() exits with this, which no exit code a child uses for a job status can be. */
+#define CHILD_DIE_EXIT 100
+static int die_exit = 1;
+
+__attribute__((noreturn, format(printf, 1, 2)))
 static void die(const char *fmt, ...)
 {
     va_list ap;
@@ -50,7 +55,18 @@ static void die(const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
-    exit(1);
+    exit(die_exit);
+}
+
+/* fork(); the child's failures exit with CHILD_DIE_EXIT. */
+static pid_t fork_child(void)
+{
+    pid_t p = fork();
+    if (p < 0)
+        die("fork");
+    if (!p)
+        die_exit = CHILD_DIE_EXIT;
+    return p;
 }
 
 /* ---- device access ---- */
@@ -339,9 +355,7 @@ static void test_multi(void)
     uint64_t done0 = reg("DONE_SEQ_LO");
     pid_t pids[MP_PROCS];
     for (int i = 0; i < MP_PROCS; i++) {
-        pids[i] = fork();
-        if (pids[i] < 0)
-            die("fork");
+        pids[i] = fork_child();
         if (!pids[i])
             multi_child(i);
     }
@@ -523,7 +537,10 @@ static void test_lost_irq(void)
     close(fd);
 }
 
-/* Child: one job, wait forever; exit code encodes the status (0 ok, 1 -EIO, 2 -ETIMEDOUT). */
+/*
+ * Child: one job, wait forever; the exit code encodes the status (0 ok, 1 -EIO, 2 -ETIMEDOUT, 10 any other).
+ * A failed check (a wait over 2 s, a wrong C) exits CHILD_DIE_EXIT, which the parent cannot count as a status.
+ */
 static void reset_waiter(const struct mxcase *cs)
 {
     int fd = open_node();
@@ -553,9 +570,7 @@ static void test_reset_waiting(void)
     hostctl("qom-set x-fault-stall true");
     pid_t pids[2];
     for (int i = 0; i < 2; i++) {
-        if ((pids[i] = fork()) < 0)
-            die("fork");
-        if (!pids[i])
+        if (!(pids[i] = fork_child()))
             reset_waiter(&cs);
     }
     /* The stalled job times out and the device is reset; un-stall so the replayed job can finish. */
@@ -573,11 +588,13 @@ static void test_reset_waiting(void)
         case 0: ok++; break;
         case 1: eio++; break;
         case 2: timedout++; break;
+        case CHILD_DIE_EXIT: die("waiter %d failed (its FAIL line is above)", i);
         default: die("waiter %d: unexpected exit %d", i, WEXITSTATUS(ws));
         }
     }
-    if (!timedout)
-        die("no job reported -ETIMEDOUT after a stall");
+    /* The reset job fails; the innocent one queued behind it is replayed and must complete, correct, in time. */
+    if (ok != 1 || timedout != 1)
+        die("want 1 ok (replayed) and 1 -ETIMEDOUT (reset), got %d ok, %d -ETIMEDOUT, %d -EIO", ok, timedout, eio);
     expect_quiescent("reset_waiting", bos0);
     printf("reset_waiting: %d ok, %d -ETIMEDOUT, %d -EIO, resets %" PRIu64 " -> %" PRIu64 "\n", ok, timedout,
            eio, resets0, reg("resets"));
@@ -753,17 +770,13 @@ static void test_kill_inflight(void)
     hostctl("qom-set x-fault-delay-ms 40");     /* 8 jobs keep the device busy for ~320 ms */
     if (pipe(p))
         die("pipe");
-    pid_t victim = fork();
-    if (victim < 0)
-        die("fork");
+    pid_t victim = fork_child();
     if (!victim)
         kill_victim(&cs, p[1]);
     if (read(p[0], &c, 1) != 1)
         die("victim did not get its jobs queued");
     uint64_t inflight = reg("inflight");
-    pid_t by = fork();
-    if (by < 0)
-        die("fork");
+    pid_t by = fork_child();
     if (!by)
         kill_bystander(&cs);
     kill(victim, SIGKILL);
@@ -829,9 +842,7 @@ static void stress_worker(unsigned seed, struct st_stats *st)
 
 static pid_t stress_spawn(unsigned seed, struct st_stats *st)
 {
-    pid_t p = fork();
-    if (p < 0)
-        die("fork");
+    pid_t p = fork_child();
     if (!p)
         stress_worker(seed, st);
     return p;
