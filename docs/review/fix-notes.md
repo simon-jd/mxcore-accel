@@ -170,3 +170,41 @@ lines: R3 in `docs/results/runs.md`.
 Host load average 29-39 by `uptime` right after the run. R3's values were inside the ranges set from R0-R2 except
 `test_lost_irq` 509 ms (range now 501-509), C/KASAN `max` 757 ms and `small` 1.8 ms (`backends.md` ranges widened)
 and RTL/C 13× (README); those docs were updated in the commit after this run.
+
+## Fix run before round 4
+
+R5 is `scripts/check-all.sh --clean` at `03bf083` (started 2026-11-26T16:10:08Z, finished 2026-11-26T16:21:21Z,
+`check-all: PASS`). Its result lines are the R5 section of `docs/results/runs.md`. The archive is
+the build host's R5 evidence archive.
+
+| Finding | Commit(s) | Test | Evidence |
+|---|---|---|---|
+| RR-I2 | `6165979`, `1a02b69`, `5cdbb83`, `66dc4e3` | `hang_under_load`, `error_under_load`, `hang_after_nohang` | R5: guilty `-EIO` at 722 / 728 / 722 ms with 15 pushes; device error at 9 / 4 / 12 ms with `error_resets` +1; after a lost-interrupt no-hang, 534 / 535 / 660 ms with 5 pushes. All inside the tests' limits |
+| RR-m6 | `d786d7d` | qtest `fault_error`; `error_under_load` | R5 qtest `ok 12 /x86_64/mxcore-accel/fault_error` on C and RTL; the error-under-load lines above |
+| RR-m11 | `b610925` | `gemm_extremes` | R5, each suite: `bit-exact, 24 elements, nan 10 inf 2 subnormal 3 negzero 0 zero_from_negzero 1` |
+| RR-m12 | `b610925` | `shared_bo_offsets` | R5, each suite: `bit-exact, 2 submits with non-zero offsets` |
+| RR-m13 | `61e2427` | host element-order check in `make host-test` | R5 `PASS: 6000036 checks, 0 failures` |
+| RR-m18 (script part) | `8630945` | `scripts/test-check-serial.sh` | R5 `test-check-serial: PASS`. The guest kernel config is still open (below) |
+| RR-m19 | `715a5c1`, `b610925` | `uapi_negatives` | R5, each suite: `11 negative cases ok, minimum shape ok` |
+| m-3 | this commit | documentation | README and `docs/results/` say the ranges are observed min-max over R0-R5, not bounds, and that out-of-run values exist: 2,842 RTL jobs and a 3 ms replay gap in `docs/review/recheck.md` |
+| m-4 | `66dc4e3` | `pause_at_timeout` | a late or cancelled timeout work now fails with that reason. R5 finished at 601 / 601 / 600 ms, handler +1, finished during probe +1, in all three suites |
+| m-5 | `8630945` | `scripts/test-check-serial.sh` | an open KCSAN report is classified when the next `BUG: KCSAN` header arrives. R5 `test-check-serial: PASS`. R5's C/KCSAN serial log has no `BUG: KCSAN` line |
+| m-6 | `9b71ce3`, `95bb322`, `03bf083`, `d1243be` | `scripts/test-guest-kmemleak.sh`; stress one reset per frozen long stall; `scripts/summarize-run.sh` | R5 `test-guest-kmemleak: PASS`. Each R5 stress line has 5 frozen long stalls and 5 resets before release. The R5 qtest blocks in `docs/results/runs.md` name `qtest-c.log` and `qtest-rtl.log` and keep `/x86_64/mxcore-accel/fault_error`. Host verdicts with digits, `check-*` and `skip` lines, and leading-FAIL per-case lines are kept (H3-WP06 review F1); the re-rendered R5 block in `docs/results/runs.md` is the evidence |
+
+C-1 (`2405ba2`) and I-1 (`72a9f3f`) were closed in the refactor. R5 still holds them: `test-doc-links: PASS` and
+`check-all: PASS`, and `kill_inflight` logged 8 jobs on the ring in all three suites.
+
+Still open, one reason each:
+
+| Finding | Why it stays open |
+|---|---|
+| RR-m1, RR-m36 | a per-file job cap or BO budget would change SUBMIT and BO_CREATE errors |
+| RR-m3 | WAIT on another file's seq returns 0 immediately; changing that is a uapi behaviour change |
+| RR-m4 | fence-init form, lifetime-sensitive, practically unreachable wrap |
+| RR-m10 | C backend under BQL |
+| RR-m18 (kernel config) | the guest kernel still has no hung-task, soft-lockup or UBSAN detector |
+| RR-m24 | the RTL backend ABI is still declared three times |
+| RR-m27 | the QEMU build still downloads meson subprojects |
+| RR-m37 | sparse is not in the devbox, and gcc does not check `__le32` |
+| RR-m40 | the guest has no `FAILSLAB` or `FAIL_PAGE_ALLOC` |
+| RR-m41 | QEMU is still built without ASan, UBSan or TSan |

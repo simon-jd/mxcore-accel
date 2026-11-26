@@ -13,21 +13,29 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | C reference vs H1's test vectors (expected values from H1's Python reference model, exact rationals) | 101,276 / 101,276 identical (H1 `3e73790`; `scripts/check-ref-vs-h1.sh`) |
 | C reference unit tests: `mxdot_ref` vs a host-double oracle, `fp32_add_rne` vs host float addition, hand-computed cases | 6,000,036 checks (2,000,000 random blocks + 4,000,000 random additions + 36 hand cases), 0 failures (`make host-test`) |
 | RTL backend (Verilated H1 `mx_dot`, ARCH=1) vs H1's vectors plus our 7 hand-written lines (`tests/host/sample.vec`) | 101,283 / 101,283 identical (101,276 + 7; H1 `3e73790`; `make rtl-test`) |
-| QEMU qtests | 12/12 with C, 11/11 with RTL (fault-timing test is C only; R4 in [docs/results/runs.md](docs/results/runs.md)) |
-| Guest suite: KASAN + lockdep + kmemleak kernel | 15/15 with C, 15/15 with RTL; no splats, no leaks |
-| Guest suite: KCSAN kernel | 15/15, no KCSAN reports in driver, DRM or dma-fence code |
+| QEMU qtests | 13/13 with C, 12/12 with RTL (`fault_hooks` is C only; `fault_error` runs on both; R5 in [docs/results/runs.md](docs/results/runs.md)) |
+| Guest suite: KASAN + lockdep + kmemleak kernel | 21/21 with C, 21/21 with RTL; no splats, no leaks |
+| Guest suite: KCSAN kernel | 21/21, no KCSAN reports in driver, DRM or dma-fence code |
 | 256×256×4096 GEMM, submit to done | first run per suite: 337–870 ms with C (KASAN and KCSAN kernels), 8.2–10.5 s with RTL (13–24× C on the same kernel and run), always bit-exact (host under load, see below) |
-| 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–8,110 jobs ok with C, 2,434–2,814 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
-| Hang recovery | guilty job failed (`-ETIMEDOUT` in R0–R3; `-EIO` since the refactor, see `docs/results/faults.md`) 723–763 ms after its submit (500 ms timeout + 200 ms progress probe + scheduling); innocent queued job replayed and correct, its submit-to-done time 4–26 ms longer than the guilty job's (two processes with different submit times; the gap mostly measures the test's own un-stall round trip, see `docs/results/faults.md`); a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
+| 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–8,110 jobs ok with C, 2,434–2,858 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
+| Hang recovery | guilty job failed (`-ETIMEDOUT` in R0–R3; `-EIO` since the refactor, see `docs/results/faults.md`) 720–763 ms after its submit (500 ms timeout + 200 ms progress probe + scheduling); innocent queued job replayed and correct, its submit-to-done time 4–26 ms longer than the guilty job's (two processes with different submit times; the gap mostly measures the test's own un-stall round trip, see `docs/results/faults.md`); a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
+| Recovery while other processes submit | `hang_under_load`: guilty `-EIO` at 722–728 ms with 15 jobs pushed (test limit 2000 ms); `error_under_load`: guilty `-EIO` at 4–12 ms, error resets +1 (test limit 500 ms). R5, all three suites |
+| Shared BO, uapi negatives, extreme GEMM | `shared_bo_offsets` bit-exact, two submits at non-zero offsets; `uapi_negatives` 11 rejected cases and a bit-exact minimum shape; `gemm_extremes` bit-exact on C and RTL (NaN, Inf, subnormal, `negzero 0`, `zero_from_negzero 1`). R5 |
 
-Ranges are observed min–max values, not bounds, over the five full regressions R0–R4 in
-[docs/results/runs.md](docs/results/runs.md) (R0–R3 on 2026-11-25, R4 on 2026-11-26 UTC). Each was
-`scripts/check-all.sh --clean` in a clean worktree: R0, R2, R3 and R4 with
+Ranges are observed min–max values, not bounds, over the six full regressions R0–R5 in
+[docs/results/runs.md](docs/results/runs.md) (R0–R3 on 2026-11-25, R4 and R5 on 2026-11-26 UTC). Each was
+`scripts/check-all.sh --clean` in a clean worktree: R0, R2, R3, R4 and R5 with
 `env MXCORE_SOURCES=<main checkout>/third_party`, and R1, the round-2 recheck's run at `ebfb339`, with sources
 fetched from the network. The logs (`out/`) are git-ignored and stay on the machine that ran them;
 `docs/results/runs.md` keeps their result lines. The host was shared with other work (load average 14–39 on R0–R3;
-R4's 1-minute load average, sampled every 30 s, was 2.32–39.40), so wall times vary from run to run and are slower
-than on an idle host. The pass/fail results do not depend on it.
+R4's 1-minute load average, sampled every 30 s, was 2.32–39.40, and R5's was 2.84–37.78), so wall times vary from
+run to run and are slower than on an idle host. The pass/fail results do not depend on it. Out-of-run values exist:
+the round-3 scratch run recorded 2,842 RTL jobs and a 3 ms replay gap (`docs/review/recheck.md`).
+
+The run that sets each bound: C first-run max GEMM 337.4 ms (R0) and 870.1 ms (R1); RTL first-run 8,244.3 ms (R4)
+and 10,451.2 ms (R2); RTL/C on that pair 13× (R3) and 24× (R0); stress jobs 5,247 (R1) and 8,110 (R4) with C,
+2,434 (R2) and 2,858 (R5) with RTL; resets 8 (R0) and 10 (R1 and R4); lost IRQs 32 (R2) and 39 (R0 and R4); guilty job
+720 ms (R5) and 763 ms (R2); replay gap 4 ms (R0) and 26 ms (R2); mid-flight reset 690 ms (R0) and 734 ms (R1).
 
 ## Ours vs reused
 

@@ -54,6 +54,8 @@ After this range the guest tests share the `gemm` helpers and one dispatch table
 
 These were left because each one changes behaviour, the kernel config, or an interface, or it is the owner's call. Nothing in this wrap-up changes code to close them.
 
+Items closed later are listed in docs/review/fix-notes.md '## Fix run before round 4'.
+
 | Finding | Why it is still open |
 |---|---|
 | RR-I2 | a hang's timeout is re-armed by every job pushed to the ring. Fixing it needs a driver-side watchdog and changes when a hang is recovered |

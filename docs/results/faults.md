@@ -59,21 +59,29 @@ in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the 
 | `test_stress_mixed` (60 s) | 6951 ok, 8 `-ETIMEDOUT`, 0 `-EIO`, 1133 abandoned; 45 kills, 21 stalls (5 of them >= 1000 ms), 36 IRQ-drop windows; 8 resets, 38 lost IRQs recovered; kmemleak clean | 6250 ok, 7 `-ETIMEDOUT`, 1032 abandoned; 21 stalls (5 >= 1000 ms); 8 resets, 38 lost IRQs | 2434 ok, 8 `-ETIMEDOUT`, 448 abandoned; 21 stalls (5 >= 1000 ms); 9 resets, 32 lost IRQs |
 | the 7 phase-1 tests | pass | pass | pass |
 
-That table is one run. Over the five full regressions R0-R4 in [runs.md](runs.md) (R0-R3 on 2026-11-25, R4 on
-2026-11-26 UTC; R1 is the round-2 recheck's run) the values ranged: `test_lost_irq` 501-509 ms; guilty job 723-763 ms,
-replayed job's time 4-26 ms longer than the guilty job's; `test_stall_inflight` 690-734 ms; stress 8-10 resets and
-32-39 lost IRQs per run. R4's guilty jobs were `-EIO` at 723, 726 and 729 ms, inside that time range. These are
-observed ranges, not bounds; the tests' own limits are 950 ms for `test_stall_inflight` and the stress assertions
-described below. R4 logged 8 jobs on the ring in all three suites; the RTL cell above is what R2 logged, before
-the test waited for jobs on the ring.
+That table is one run. Over the six full regressions R0-R5 in [runs.md](runs.md) (R0-R3 on 2026-11-25, R4 and R5 on
+2026-11-26 UTC; R1 is the round-2 recheck's run) the values ranged: `test_lost_irq` 500-509 ms (R5 sets 500, R3 sets
+509); guilty job 720-763 ms (R5 sets 720, R2 sets 763); replayed job's time 4-26 ms longer than the guilty job's
+(R0 sets 4, R2 sets 26); `test_stall_inflight` 690-734 ms (R0 sets 690, R1 sets 734); stress 8-10 resets and 32-39
+lost IRQs per run (R2 sets 32 lost IRQs, R0 and R4 set 39; 10 resets in R1 and R4). R4's guilty jobs were `-EIO` at
+723, 726 and 729 ms. R5's were `-EIO` at 720, 724 and 722 ms. These are observed ranges, not bounds; the tests' own
+limits are 950 ms for `test_stall_inflight` and the stress assertions described below. Out-of-run values exist: the
+round-3 scratch run recorded a 3 ms replay gap (`docs/review/recheck.md`). R4 and R5 each logged 8 jobs on the ring
+in all three suites; the RTL cell above is what R2 logged, before the test waited for jobs on the ring.
+
+Those recovery times still hold while another process keeps submitting. In R5, `hang_under_load` failed the guilty
+job with `-EIO` at 722 ms (C/KASAN), 728 ms (C/KCSAN) and 722 ms (RTL), with 15 jobs pushed in the meantime, inside
+the test's 2000 ms limit. `error_under_load` failed it with `-EIO` at 9 ms, 4 ms and 12 ms, and `error_resets` rose
+by 1, inside the test's 500 ms limit. `hang_after_nohang` (a lost-interrupt no-hang, then a stall, while submits
+continued) failed it at 534 ms, 535 ms and 660 ms with 5 jobs pushed.
 
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. Each
 `test_reset_while_waiting` time is one waiter process's own submit-to-done time; the two waiters submit at slightly
 different moments, so the 4-26 ms is the difference of two durations with different start times, not a replay
 latency. It also includes the test's own un-stall round trip: `x-fault-stall` stays set across the reset, so the
 replayed job can finish only after the parent has seen the reset (it polls debugfs `resets` every 10 ms) and cleared
-the stall through `hostctl` and QMP on the host. The host was shared with other work (load average 14-39 on R0-R3; R4's 1-minute load average was 2.32-39.40,
-[runs.md](runs.md)), which widens these times. Since the round-2 recheck
+the stall through `hostctl` and QMP on the host. The host was shared with other work (load average 14-39 on R0-R3; R4's 1-minute load average was 2.32-39.40 and
+R5's was 2.84-37.78, [runs.md](runs.md)), which widens these times. Since the round-2 recheck
 (m-4) the stress test counts stalls >= 1000 ms as long (500 ms timeout + 200 ms probe + 300 ms host slack) and
 requires a reset and a failed job when there was one (`-ETIMEDOUT` in R0-R3, `-EIO` since the refactor, see the
 status note below); R0 and R1 used 800 ms (7 or 8 long stalls per run).
@@ -120,7 +128,7 @@ as `other` and the run passed.
   the plan's review focus 2) said a reset job gets `-EIO`. Now it does (`docs/review/refactor-review.md`, RR-I1):
   `-ETIMEDOUT` only ever means "not finished yet". The kernel log (`timed out: reset` vs `device error`) and the
   debugfs counters (`timeouts`, `resets`) still tell a hang from a device error. The R0-R3 rows above predate this
-  and show `-ETIMEDOUT` for the guilty job. R4 shows `-EIO` and 0 `-ETIMEDOUT` in each suite ([runs.md](runs.md)).
+  and show `-ETIMEDOUT` for the guilty job. R4 and R5 show `-EIO` and 0 `-ETIMEDOUT` in each suite ([runs.md](runs.md)).
 - **Separate test scripts.** There are six fault test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
   `test_stall_inflight.sh`, `test_pause_at_timeout.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of
   one `test_faults.sh`, so each one passes or fails on its own in `tests/guest/list`.
