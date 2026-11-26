@@ -1,3 +1,4 @@
-STATE: RUNNING
-Task 9: wrap-up complete (all tasks in docs/plan.md done)
-Note: scripts/check-all.sh --clean passes from scratch: host tests, C and RTL vs H1 2c92d21 vectors, qtests (C 6/6, RTL 5/5), guest suite on KASAN (C, RTL) and KCSAN (C). See README.md and docs/review/final.md.
+STATE: DONE
+FIXES: DONE 2026-11-25
+Task 9: wrap-up complete (all tasks in docs/plan.md done). Independent review fixed: see docs/review/fix-notes.md.
+Note: scripts/check-all.sh --clean passes from a clean worktree at cf65431: host tests, C and RTL vs H1 3e73790 vectors, qtests (C 6/6, RTL 5/5), 12/12 guest tests on KASAN (C, RTL) and KCSAN (C). See README.md and docs/review/fix-notes.md.
