@@ -27,9 +27,10 @@ extern "C" {
 #define DRM_MXCORE_WAIT			0x03
 
 /*
- * Allocate a buffer of at least @size bytes (max 64 MiB); returns a per-file handle. The buffer
- * is physically contiguous: without CMA or an IOMMU (as on the reference guest) a size above
- * 4 MiB fails with -ENOMEM. One operand never needs more than 1 MiB.
+ * Allocate a buffer of at least @size bytes (max 64 MiB); returns a per-file handle. A size of 0
+ * or above 64 MiB, or a non-zero pad, is -EINVAL. The buffer is physically contiguous: without
+ * CMA or an IOMMU (as on the reference guest) a size above 4 MiB, up to 64 MiB, fails with
+ * -ENOMEM. One operand never needs more than 1 MiB.
  */
 struct drm_mxcore_bo_create {
 	__u64 size;
@@ -37,7 +38,10 @@ struct drm_mxcore_bo_create {
 	__u32 pad;		/* must be 0 */
 };
 
-/* Fake offset to pass to mmap() on the device node. */
+/*
+ * Fake offset to pass to mmap() on the device node. An unknown handle is -ENOENT; a non-zero
+ * pad is -EINVAL.
+ */
 struct drm_mxcore_bo_mmap_offset {
 	__u32 handle;
 	__u32 pad;		/* must be 0 */
@@ -73,7 +77,8 @@ struct drm_mxcore_submit {
  *   -EIO       the job failed: it hung and the device was reset, or the device reported an
  *              error; C is not valid;
  *   -ENODEV    the device was removed while the job was queued or running.
- * An interrupted wait returns -EINTR/-ERESTARTSYS; a seq never handed out returns -EINVAL.
+ * An interrupted wait returns -EINTR/-ERESTARTSYS; a non-zero pad, or a seq never handed out
+ * (seq 0 never is), returns -EINVAL.
  * A seq handed out to another open file reports 0 at once.
  */
 struct drm_mxcore_wait {
