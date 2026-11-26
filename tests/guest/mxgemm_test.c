@@ -669,6 +669,7 @@ static void test_pause_at_timeout(void)
     struct gemm g;
     load_case("small", &cs);
     uint64_t bos0 = reg("bos"), resets0 = reg("resets"), timeouts0 = reg("timeouts");
+    uint64_t calls0 = reg("timeout_calls"), probe_done0 = reg("probe_finished");
     gemm_new(fd, &cs, 1, &g);
     alarm(30);
 
@@ -679,14 +680,20 @@ static void test_pause_at_timeout(void)
     double dt = now_ms() - t0;
     hostctl("qom-set x-fault-delay-ms 0");
     uint64_t resets = reg("resets") - resets0, timeouts = reg("timeouts") - timeouts0;
+    uint64_t calls = reg("timeout_calls") - calls0, probe_done = reg("probe_finished") - probe_done0;
     printf("pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after %.0f ms, status %d, "
-           "timeouts +%" PRIu64 ", resets +%" PRIu64 "\n", dt, st, timeouts, resets);
+           "timeout handler +%" PRIu64 ", finished during probe +%" PRIu64 ", timeouts +%" PRIu64
+           ", resets +%" PRIu64 "\n", dt, st, calls, probe_done, timeouts, resets);
     fflush(stdout);
     if (st || resets)
         die("pause_at_timeout: a job that finished ~100 ms after its timeout was reset (status %d, resets +%" PRIu64
             ")", st, resets);
     if (dt < 550)
         die("pause_at_timeout: finished after %.0f ms, before the 500 ms timeout plus a margin: nothing tested", dt);
+    /* The pass must come from the probe, not from a timeout that never fired. */
+    if (calls != 1 || probe_done != 1)
+        die("pause_at_timeout: timeout handler ran %" PRIu64 " times, took the finished-during-probe path %" PRIu64
+            " times; want 1 and 1: nothing tested", calls, probe_done);
     check_c(&cs, g.c[0].map, "pause_at_timeout");
     gemm_close(fd, &g);
     close(fd);

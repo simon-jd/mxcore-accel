@@ -54,6 +54,8 @@ struct mxcore_dev {
 	atomic_t timeouts;
 	atomic_t lost_irqs;
 	atomic_t extensions;		/* timeouts let run on because PROGRESS moved */
+	atomic_t timeout_calls;		/* mxcore_timedout_job entries, whatever the outcome */
+	atomic_t probe_finished;	/* timeouts whose job finished during the progress probe */
 };
 
 /* A job whose timeout fires while the device is still making progress gets at most this many more. */

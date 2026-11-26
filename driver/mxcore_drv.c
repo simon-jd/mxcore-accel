@@ -83,6 +83,8 @@ static int mxcore_regs_show(struct seq_file *m, void *unused)
 	seq_printf(m, "%-16s %d\n", "timeouts", atomic_read(&mx->timeouts));
 	seq_printf(m, "%-16s %d\n", "lost_irqs", atomic_read(&mx->lost_irqs));
 	seq_printf(m, "%-16s %d\n", "extensions", atomic_read(&mx->extensions));
+	seq_printf(m, "%-16s %d\n", "timeout_calls", atomic_read(&mx->timeout_calls));
+	seq_printf(m, "%-16s %d\n", "probe_finished", atomic_read(&mx->probe_finished));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mxcore_regs);

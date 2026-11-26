@@ -84,6 +84,8 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 	u32 hw_err, replayed;
 	int err, idx;
 
+	atomic_inc(&mx->timeout_calls);
+
 	/* Unplugged: mxcore_remove() already failed every hardware fence, so the job is about to finish. */
 	if (!drm_dev_enter(&mx->drm, &idx))
 		return DRM_GPU_SCHED_STAT_NO_HANG;
@@ -116,6 +118,7 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 			}
 			/* It may finish during the probe (the device stops adding to PROGRESS then, too). */
 			if (mxcore_job_finished(job)) {
+				atomic_inc(&mx->probe_finished);
 				drm_dev_exit(idx);
 				return DRM_GPU_SCHED_STAT_NO_HANG;
 			}

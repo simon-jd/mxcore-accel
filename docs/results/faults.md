@@ -24,7 +24,9 @@ does this:
      period. The window was 50 ms until the recheck (m2): a backend thread the host deschedules for longer than that
      right at a timeout, or a job that finishes ~100 ms after it, was reset although healthy (`test_pause_at_timeout`
      failed: `out/serial-pause-at-timeout-prefix.log`, reset at 557 ms, `-ETIMEDOUT`). A real hang now costs up to
-     200 ms more before the reset.
+     200 ms more before the reset. debugfs also counts every handler entry (`timeout_calls`) and every job that
+     finished during the probe (`probe_finished`); `test_pause_at_timeout` requires +1 of each, so it cannot pass
+     because the timeout never fired (a 1000 ms timeout makes it fail: `out/serial-m3-mutant-timeout1000.log`).
 2. **Hang or device error.** The IRQ thread calls `drm_sched_fault` when it sees ERROR, so this path starts right away
    in that case. The handler then:
    - pauses the scheduler work queue;
