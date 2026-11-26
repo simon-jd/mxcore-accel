@@ -59,10 +59,14 @@ struct mxcore_dev {
 /* A job whose timeout fires while the device is still making progress gets at most this many more. */
 #define MXCORE_MAX_EXTENSIONS	120
 /*
- * "Still making progress" means PROGRESS moves within this window at the timeout. The slowest legitimate
- * rate is backend=rtl on the largest K (4096): one output element, +128 to PROGRESS, about every 0.13 ms.
+ * "Still making progress" means PROGRESS moves (or the job finishes) within this window at the timeout,
+ * polled every MXCORE_PROGRESS_POLL_MS. The slowest legitimate rate is backend=rtl on the largest K (4096):
+ * one output element, +128 to PROGRESS, about every 0.13 ms. The window is much longer than that so that
+ * a backend thread the host deschedules for up to ~200 ms (a loaded host) is not reset; a hung job pays
+ * for it with a reset up to 200 ms later.
  */
-#define MXCORE_PROGRESS_PROBE_MS	50
+#define MXCORE_PROGRESS_PROBE_MS	200
+#define MXCORE_PROGRESS_POLL_MS		10
 
 static inline struct mxcore_dev *to_mxcore(struct drm_device *drm)
 {

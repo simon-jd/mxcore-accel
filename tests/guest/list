@@ -9,5 +9,6 @@ test_wait_timeout.sh
 test_lost_irq.sh
 test_reset_while_waiting.sh
 test_stall_inflight.sh
+test_pause_at_timeout.sh
 test_kill_inflight.sh
 test_stress_mixed.sh

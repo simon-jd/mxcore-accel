@@ -9,6 +9,7 @@
  *   mxgemm_test wait_timeout       WAIT 10 ms on a stalled device -> -ETIMEDOUT, then recovers
  *   mxgemm_test lost_irq           completion IRQ dropped -> job recovered by the timeout handler, no reset
  *   mxgemm_test reset_waiting      stalled device, two waiting processes -> reset, nobody hangs past 2 s
+ *   mxgemm_test pause_at_timeout   device pauses 600 ms (timeout 500) then finishes -> no reset, bit-exact
  *   mxgemm_test kill_inflight      SIGKILL a process with 8 jobs on the ring; others unaffected, all freed
  *   mxgemm_test stress SECONDS     random submits / kills / fault toggles, then every invariant holds
  */
@@ -646,12 +647,50 @@ static void test_stall_inflight(void)
     if (t_ext && t_ext - t_stop > 100)
         die("timeout extension granted at %.0f ms, %.0f ms after the device stopped making progress", t_ext - t0,
             t_ext - t_stop);
-    if (lag > 800)
-        die("reset came %.0f ms after the device stopped making progress, want at most one period (500) + 300",
-            lag);
+    /* One period (500) + the driver's progress probe (200) + slack; two periods would be at least 1200. */
+    if (lag > 950)
+        die("reset came %.0f ms after the device stopped making progress, want at most one period (500) + "
+            "probe (200) + 250", lag);
     gemm_close(fd, &g);
     close(fd);
     expect_quiescent("stall_inflight", bos0);
+}
+
+/*
+ * A healthy device that makes no progress for a short while right at the timeout (as a backend thread does when
+ * the host deschedules it) must not be reset. x-fault-delay-ms 600 adds 600 ms of modelled time after the compute,
+ * during which PROGRESS does not move; the timeout (500 ms) fires about 100 ms before the job finishes. The driver's
+ * progress probe must see the job finish instead of resetting it.
+ */
+static void test_pause_at_timeout(void)
+{
+    int fd = open_node();
+    struct mxcase cs;
+    struct gemm g;
+    load_case("small", &cs);
+    uint64_t bos0 = reg("bos"), resets0 = reg("resets"), timeouts0 = reg("timeouts");
+    gemm_new(fd, &cs, 1, &g);
+    alarm(30);
+
+    hostctl("qom-set x-fault-delay-ms 600");
+    double t0 = now_ms();
+    uint64_t seq = gemm_submit(fd, &g, 0);
+    int st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
+    double dt = now_ms() - t0;
+    hostctl("qom-set x-fault-delay-ms 0");
+    uint64_t resets = reg("resets") - resets0, timeouts = reg("timeouts") - timeouts0;
+    printf("pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after %.0f ms, status %d, "
+           "timeouts +%" PRIu64 ", resets +%" PRIu64 "\n", dt, st, timeouts, resets);
+    fflush(stdout);
+    if (st || resets)
+        die("pause_at_timeout: a job that finished ~100 ms after its timeout was reset (status %d, resets +%" PRIu64
+            ")", st, resets);
+    if (dt < 550)
+        die("pause_at_timeout: finished after %.0f ms, before the 500 ms timeout plus a margin: nothing tested", dt);
+    check_c(&cs, g.c[0].map, "pause_at_timeout");
+    gemm_close(fd, &g);
+    close(fd);
+    expect_quiescent("pause_at_timeout", bos0);
 }
 
 #define KILL_JOBS 8
@@ -727,7 +766,7 @@ static void test_kill_inflight(void)
 /* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */
 #define ST_WORKERS 4
 #define ST_CASES 5
-#define ST_LONG_STALL_US 800000  /* > job_timeout_ms (500) + MXCORE_PROGRESS_PROBE_MS (50) + slack */
+#define ST_LONG_STALL_US 800000  /* > job_timeout_ms (500) + MXCORE_PROGRESS_PROBE_MS (200) + slack */
 static const char *st_case_names[ST_CASES] = { "small", "mp0", "mp1", "mp2", "mp3" };
 static struct mxcase st_cases[ST_CASES];
 
@@ -905,6 +944,8 @@ int main(int argc, char **argv)
         test_reset_waiting();
     } else if (!strcmp(argv[1], "stall_inflight")) {
         test_stall_inflight();
+    } else if (!strcmp(argv[1], "pause_at_timeout")) {
+        test_pause_at_timeout();
     } else if (!strcmp(argv[1], "kill_inflight")) {
         test_kill_inflight();
     } else {

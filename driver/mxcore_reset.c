@@ -95,25 +95,30 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 
 	/*
 	 * Slow, not hung: a slow backend (backend=rtl, a cycle-level model of the RTL) can take seconds
-	 * for a large GEMM. If PROGRESS moves now, over a short probe window, the device is still working
+	 * for a large GEMM. If PROGRESS moves now, within a probe window, the device is still working
 	 * through the ring; give the job another timeout period, up to MXCORE_MAX_EXTENSIONS. Sampling
 	 * now rather than comparing with a value from run_job matters: a job that made progress and then
-	 * stalled must be reset at this timeout, not get one more period first.
+	 * stalled must be reset at this timeout, not get one more period first. The window is polled and
+	 * long enough (MXCORE_PROGRESS_PROBE_MS) that a backend thread the host deschedules for a while,
+	 * or a job that finishes shortly after its timeout, is not taken for a hang.
 	 */
 	if (!READ_ONCE(mx->hw_err) && job->extensions < MXCORE_MAX_EXTENSIONS) {
 		u32 progress = mx_rd(mx, MXCORE_PROGRESS);
+		unsigned int waited;
 
-		msleep(MXCORE_PROGRESS_PROBE_MS);
-		if (mx_rd(mx, MXCORE_PROGRESS) != progress) {
-			job->extensions++;
-			atomic_inc(&mx->extensions);
-			drm_dev_exit(idx);
-			return DRM_GPU_SCHED_STAT_NO_HANG;
-		}
-		/* It may have finished during the probe (the device stops adding to PROGRESS then, too). */
-		if (mxcore_job_finished(job)) {
-			drm_dev_exit(idx);
-			return DRM_GPU_SCHED_STAT_NO_HANG;
+		for (waited = 0; waited < MXCORE_PROGRESS_PROBE_MS; waited += MXCORE_PROGRESS_POLL_MS) {
+			msleep(MXCORE_PROGRESS_POLL_MS);
+			if (mx_rd(mx, MXCORE_PROGRESS) != progress) {
+				job->extensions++;
+				atomic_inc(&mx->extensions);
+				drm_dev_exit(idx);
+				return DRM_GPU_SCHED_STAT_NO_HANG;
+			}
+			/* It may finish during the probe (the device stops adding to PROGRESS then, too). */
+			if (mxcore_job_finished(job)) {
+				drm_dev_exit(idx);
+				return DRM_GPU_SCHED_STAT_NO_HANG;
+			}
 		}
 	}
 
