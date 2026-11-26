@@ -22,10 +22,12 @@ The drm_sched timeout stays `job_timeout_ms`. On a quiet ring the handler still 
 after `run_job`, which is what `reset_while_waiting`, `stall_inflight` and `pause_at_timeout`
 measure. The watchdog is what keeps a stream of pushes from postponing that recovery.
 
-Either trigger only starts a check. The handler resets the job only if it neither finishes nor
-moves PROGRESS during its 200 ms probe (`MXCORE_PROGRESS_PROBE_MS`). So a hang is reset up to
-200 ms after the trigger, and a job whose PROGRESS stops shortly before a drm_sched timeout can
-be reset after about 200 ms without progress, whatever `job_timeout_ms` is.
+Either trigger only starts a check. A latched device error is reset at once, without a probe.
+Otherwise the handler resets the job if it neither finishes nor moves PROGRESS during its
+200 ms probe (`MXCORE_PROGRESS_PROBE_MS`), which runs to its end before any reset, or if the job
+has used up its `MXCORE_MAX_EXTENSIONS`. So a hang is reset about 200 ms (plus scheduling)
+after the trigger, and a job whose PROGRESS stops shortly before a drm_sched timeout can be
+reset after about 200 ms without progress, whatever `job_timeout_ms` is.
 
 Device-error resets are counted in debugfs as `error_resets`, next to `timeout_calls` and
 `probe_finished`. Debugfs is not uapi.

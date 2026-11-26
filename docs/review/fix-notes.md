@@ -214,15 +214,16 @@ Still open, one reason each:
 ## Round 4: final acceptance
 
 The round-4 acceptance re-ran the whole gate from a clean worktree at `c3ccf15` (run A4 in `docs/results/runs.md`,
-`check-all: PASS`), reviewed the tree independently, and fixed what it found in these commits:
+`check-all: PASS`), reviewed the tree independently, had its own commits reviewed again, and fixed what it found:
 
 | Commit | What |
 |---|---|
-| `aebd477` | the docs named the run archives by an absolute path in the build host's home directory (its user name); now `<portfolio>/...`, and `scripts/test-no-host-paths.sh` in `make host-test` fails on such paths |
-| `5098efc` | `kill_inflight` (round-3 I-1) now requires the victim's jobs to be still on the ring after the victim exited, then to complete with no reset; `reset_while_waiting` requires both jobs on the ring before the reset. Mutants that let the jobs drain before the kill, or bring the second job in after the reset, fail the new tests and pass the old ones |
+| `aebd477` | the docs named the run archives by an absolute path in the build host's home directory (its user name); now `<portfolio>/...`, and `scripts/test-no-host-paths.sh` in `make host-test` fails on such paths. Git history still holds them (commits `b394f8b`, `cd9053b`); removing them there needs a history rewrite before publishing, which is the owner's decision |
+| `5098efc` | `kill_inflight` (round-3 I-1) requires the victim's jobs to be still on the ring after the victim exited, then to complete with no reset; `reset_while_waiting` requires both jobs on the ring before the reset. Mutants that let the jobs drain before the kill, or bring the second job in after the reset, fail the new tests and pass the old ones |
 | `2588def` | `check-all.sh` fails when the RTL guest suite or the RTL qtests ran on another backend |
-| `c30becf` | the `job_timeout_ms` description names the drm_sched timeout and the 200 ms probe again (RR-m33 had regressed) |
-| the commit that adds this section | doc corrections: out-of-range values from other runs collected in `docs/results/runs.md`, run dates and R1's provenance, `error_under_load`'s start point, the nine fault scripts and the missing hung-task detector in `faults.md`, what `gemm_extremes` cannot see, host RTL ranges, `x-fault-stall` across reset and the RCiEP in `device.md`, round labels in this file |
+| `c30becf` | the `job_timeout_ms` description names the drm_sched timeout and the probe again (RR-m33 had regressed), `docs/design.md` explains the two triggers, and `docs/review/refactor.md`'s RR-m33 row notes the regression |
+| `63c7c08`, `67988ec` | doc corrections: out-of-range values from other runs collected in `docs/results/runs.md` with the A4 block; run dates and R1's provenance; `error_under_load`'s start point; the nine fault scripts and the missing hung-task detector in `faults.md`; what `gemm_extremes` cannot see; host RTL ranges, without a value whose log was not kept; `x-fault-stall` across reset and the RCiEP in `device.md`; H1 described in the README requirements and `docs/design.md` in its doc list; round labels, m-3's commit and RR-m3's restart half in this file |
+| the commit that adds this table | from the review of the commits above: `kill_inflight` holds the bystander back and also requires the driver to still hold the victim's unfinished jobs (ring list, job objects, buffers) after the victim exited; the `job_timeout_ms` text and `design.md` say that a device error or used-up extensions reset without the probe, that the probe runs to its end, and when the watchdog clock starts; `test-no-host-paths.sh` also catches a user name at the end of a path and in files under hidden tool directories; the C qtest step pins `MXCORE_QTEST_BACKEND` empty; corrected numbers and round-3 citations |
 
 The Minor findings the acceptance left open are listed in its report, which is `docs/review/recheck.md` once the
 round is recorded (the round-3 report is kept as `docs/review/recheck-round3.md` then).

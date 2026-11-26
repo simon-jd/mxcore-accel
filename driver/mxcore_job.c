@@ -29,7 +29,7 @@
 unsigned int job_timeout_ms = 500;
 module_param(job_timeout_ms, uint, 0444);
 MODULE_PARM_DESC(job_timeout_ms,
-		 "Timeout, ms (default 500). The job at the ring head is checked when no job started or finished for this long (drm_sched), or when neither COMPLETED_SEQ nor PROGRESS changed for this long (watchdog; a push never restarts that clock). It is reset only if it neither finishes nor moves PROGRESS during a 200 ms probe");
+		 "Timeout, ms (default 500). The job at the ring head is checked when no job started or finished for this long (drm_sched), or when neither COMPLETED_SEQ nor PROGRESS changed for this long (watchdog; its clock starts when the ring becomes non-empty and a later push never restarts it). A latched device error resets at once; otherwise the job is reset if it neither finishes nor moves PROGRESS during a 200 ms probe, or has used up its extensions");
 
 static const char *mxcore_fence_driver_name(struct dma_fence *f)
 {

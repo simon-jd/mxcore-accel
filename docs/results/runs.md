@@ -33,7 +33,8 @@ Other full `scripts/check-all.sh --clean` runs passed too. Their pass/fail and b
 some host-dependent timing and throughput values fall outside the R0-R5 ranges that README and `docs/results/`
 quote. The table lists those of the runs this repository documents. The per-change verification runs of the fix
 run, whose `check-all` output stays on the build host, show the same kind of spread (their lowest first RTL `max` is
-8,236.6 ms):
+8,213.8 ms). `error_under_load` and `hang_after_nohang` exist only since the fix run, so their published values are
+R5's alone:
 
 | Run | Value | R0-R5 range |
 |---|---|---|
@@ -43,7 +44,8 @@ run, whose `check-all` output stays on the build host, show the same kind of spr
 | same | RTL stress 2,870 jobs ok | 2,434-2,858 |
 | A4, the round-4 acceptance run at `c3ccf15` (section A4 below) | RTL first `max` 8,240.3 ms | 8,244-10,451 ms |
 | same | RTL stress 2,990 jobs ok | 2,434-2,858 |
-| same | `error_under_load` on RTL, 3 ms | 4-12 ms |
+| same | `error_under_load` on RTL, 3 ms | 4-12 ms (R5) |
+| same | `hang_after_nohang` 527 / 528 ms (C/KASAN, C/KCSAN) and 667 ms (RTL) | 534-660 ms (R5) |
 | same | host RTL 893 ns streamed, 1,636 ns isolated | 907-1,180 ns, 1,674-2,591 ns |
 
 The round-3 scratch run's RTL stress count of 2,842, which earlier versions of README listed here, is inside the range
@@ -1027,4 +1029,5 @@ It started at 2026-11-26T18:09:43Z and finished at 2026-11-26T18:21:51Z. The 1-m
 has no `BUG: KCSAN` line. The logs are in `<portfolio>/wt/acc4-logs/a4-c3ccf15.tar.xz` on the build host (sha256
 `bc0ce0482ce3bf8ffcaa6e03c89441c64a1b689fa5973aeb7999f9b885908bbb`). The acceptance's later commits changed
 `kill_inflight`, `reset_while_waiting`, the end of `check-all.sh` and the `job_timeout_ms` description, so A4's
-`kill_inflight` line still has the old form.
+`kill_inflight` and `reset_waiting` lines have the old form. Since then `kill_inflight` prints the count still on the
+ring after the victim exited and runs with `x-fault-delay-ms` 100 instead of 40.

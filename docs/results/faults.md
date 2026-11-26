@@ -44,7 +44,7 @@ does this:
 ## Results
 
 Source: run R2 in [runs.md](runs.md): `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean`
-in a clean worktree at `4533804` on 2026-11-25 (summary `out/wt1-check.log`, serial logs `out/wt1/serial-c-kasan.log`,
+in a clean worktree at `4533804` on 2026-11-25 local time (summary `out/wt1-check.log`, serial logs `out/wt1/serial-c-kasan.log`,
 `out/wt1/serial-c-kcsan.log`, `out/wt1/serial-rtl-kasan.log`; `out/` is git-ignored, runs.md keeps the result
 lines). All 13 guest tests passed in all three suites: C backend on the KASAN and the KCSAN kernel, RTL backend on
 the KASAN kernel. There were no KASAN, lockdep, kmemleak, WARN or RCU-stall reports and no KCSAN reports in driver,
@@ -72,15 +72,16 @@ limits are 950 ms for `test_stall_inflight` and the stress assertions described 
 values outside these ranges (a 3 ms replay gap in the round-3 recheck's run, a 3 ms `error_under_load` in the round-4
 acceptance run); [runs.md](runs.md) lists them under "Values outside the R0–R5 ranges". R4 and R5 each logged 8 jobs
 on the ring in all three suites; the RTL cell above is what R2 logged, before the test waited for jobs on the ring.
-Since the round-4 acceptance `test_kill_inflight` also requires the victim's jobs to be still on the ring after the
-victim has exited, then to complete with no reset, and `test_reset_while_waiting` requires both jobs on the ring
+Since the round-4 acceptance `test_kill_inflight` also requires the victim's unfinished jobs to be still on the ring
+and still held by the driver (ring list, job objects, buffers) after the victim has exited, then to complete with no
+reset, and `test_reset_while_waiting` requires both jobs on the ring
 before the reset.
 
 Those recovery times still hold while another process keeps submitting. In R5, `hang_under_load` failed the guilty
 job with `-EIO` at 722 ms (C/KASAN), 728 ms (C/KCSAN) and 722 ms (RTL), with 15 jobs pushed in the meantime, inside
 the test's 2000 ms limit (measured from the guilty job's submit). `error_under_load` holds the guilty job with
 `x-fault-stall`, arms `x-fault-error` and releases the stall; the guilty job failed with `-EIO` 9 ms, 4 ms and 12 ms
-after the release, and `error_resets` rose by 1, inside the test's 500 ms limit. `hang_after_nohang` (a
+after the test asked the host for the release (so the time includes the `hostctl` round trip), and `error_resets` rose by 1, inside the test's 500 ms limit. `hang_after_nohang` (a
 lost-interrupt no-hang, then a stall, while submits continued) failed it at 534 ms, 535 ms and 660 ms with 5 jobs
 pushed.
 

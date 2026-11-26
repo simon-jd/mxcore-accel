@@ -30,7 +30,7 @@ passed with the documented counts. Lens c ran the H1-vector probes and check-ser
 QEMU builds and no VMs were run in the review: the guest and qtest repros below are commands, not observed output,
 unless marked "observed". The full regression runs in Step 3.
 
-Open items of `recheck.md` (round 3) were not re-reported. Their status is at the end.
+Open items of `recheck.md` (round 3, as committed in `ff8c7e6`) were not re-reported. Their status is at the end.
 
 ## Findings
 
@@ -280,7 +280,7 @@ pinning slab until close (documented limit), the warning that distro sparse chec
 H3), and that the planned two-thread run cannot tell a fixed driver from a broken one (true, and acted on: RR-C3 was
 shown with a widened window, see `docs/review/refactor.md`).
 
-### Open items from recheck round 3 (`docs/review/recheck.md`)
+### Open items from recheck round 3 (`docs/review/recheck.md` as committed in `ff8c7e6`)
 
 - **C-1** still open: `docs/results/runs.md:14` and `docs/review/fix-notes.md:3` cite `docs/review/recheck.md` for the
   round-2 reproduction table; that file now holds round 3 (round 2 is `recheck-round2.md`).
