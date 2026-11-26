@@ -64,7 +64,7 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 - One MSI-X vector; DONE raised per descriptor completed while IRQ_MASK.DONE is set.
 - Fault hooks (QOM properties, set with `qom-set` over QMP, for tests only): `x-fault-delay-ms` (delay each
   completion), `x-fault-drop-irq` (complete without raising the interrupt), `x-fault-stall` (stop processing until
-  cleared or reset).
+  cleared or reset), `x-fault-error` (the next descriptor that starts fails with a chosen error code; one-shot).
 
 ## Behaviour details (decisions made in the model)
 
@@ -75,11 +75,13 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 - **Scheduling.** A write to CTRL or RING_TAIL, or clearing `x-fault-stall`, schedules a bottom half. The BH
   starts the descriptor at HEAD only when all of these hold: ENABLE is set, the device is not halted on an error,
   nothing is in flight, the stall hook is off, and HEAD ≠ TAIL. One descriptor is in flight at a time.
-- **Start.** The device first checks the ring: RING_SIZE must be a power of two in 2..256, RING_BASE must be
-  64-byte aligned, RING_BASE + RING_SIZE·64 must not wrap past 2^64, and both TAIL and HEAD must be less than
-  RING_SIZE. HEAD can be past the end when RING_SIZE was shrunk without CTRL.RESET. If any check fails, it reports
-  error 4, so the device never fetches a descriptor from outside the ring. It then DMA-reads the descriptor and
-  checks M/N/K (error 1). Next it DMA-reads all of A and B; any failed read or address overflow, including one in
+- **Start.** If `x-fault-error` is non-zero, this start fails with that code and the hook clears itself, before
+  the checks below and before any DMA. Otherwise the device first checks the ring: RING_SIZE must be a power of
+  two in 2..256, RING_BASE must be 64-byte aligned, RING_BASE + RING_SIZE·64 must not wrap past 2^64, and both
+  TAIL and HEAD must be less than RING_SIZE. HEAD can be past the end when RING_SIZE was shrunk without CTRL.RESET.
+  If any check fails, it reports error 4, so the device never fetches a descriptor from outside the ring. It then
+  DMA-reads the descriptor and checks M/N/K (error 1). Next it DMA-reads all of A and B; any failed read or
+  address overflow, including one in
   the C range, gives error 2. Finally it computes C into a host buffer with the backend. C is not written yet.
 - **RTL backend thread.** With `backend=rtl` the compute runs on a worker thread ("mxcore-rtl"), off the BQL:
   the Verilated model costs about 0.9 µs per block, so a 256×256×4096 GEMM (8.4M blocks) takes seconds of
@@ -116,12 +118,23 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 - **`x-fault-stall`.** While set, no new descriptor starts. A descriptor already in flight finishes computing,
   but its completion (the C write, HEAD, SEQ and IRQ) is held. Clearing the hook releases a held completion at
   once (it schedules the completion BH; the virtual clock does not have to move), or else restarts processing.
+- **`x-fault-error`.** Test-only uint32, default 0 (off). A non-zero value must be an error code the device
+  already reports (1 bad size, 2 DMA fault, 4 ring misconfigured, 5 backend failure); `qom-set` rejects any
+  other value, including the reserved code 3. The next descriptor the device starts after the property is set
+  fails with ERROR_CODE equal to that value, exactly as a real failure of that descriptor would: STATUS.ERROR
+  and IRQ ERROR are set, C is not written, COMPLETED_SEQ is not advanced, HEAD stays on that descriptor, and
+  processing stops until CTRL.RESET. The hook runs in the main-loop bottom half when the descriptor starts,
+  before any DMA and before the job is handed to a backend. It does not run on the RTL worker thread or in the
+  completion bottom half. If `x-fault-stall` is set, no descriptor starts until the stall is released, and the
+  descriptor the hook fails is the first one started after that. The hook is one-shot: once it has fired the
+  property reads back 0. CTRL.RESET and a device reset do not disarm a hook that is armed but has not fired.
 - **CTRL.RESET** cancels in-flight work, including a held completion, so C is never written. It clears HEAD,
   TAIL, ERROR_CODE, STATUS.ERROR and IRQ_STATUS. It keeps RING_BASE, RING_SIZE, IRQ_MASK, COMPLETED_SEQ and the
   ENABLE bit written in the same access. RESET reads back as 0.
 - **Device reset** (a system reset; the device has no FLR) sets every register back to its power-on value:
   everything is 0 except ID, VERSION and BACKEND. The fault hooks are not register state, and reset leaves them
-  alone. With `backend=rtl`, a computation cancelled by a reset stops only at the end of the C row it is on. So
+  alone, including an `x-fault-error` value that is armed but has not fired. With `backend=rtl`, a computation
+  cancelled by a reset stops only at the end of the C row it is on. So
   PROGRESS can still grow by up to N·K/32 blocks after a device reset (or a CTRL.RESET).
 - **Migration** is not supported; the vmstate is marked unmigratable.
 
@@ -129,7 +142,7 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 
 `scripts/run-qtests.sh` runs `tests/qtest/mxcore-accel-test` in the devbox. With
 `MXCORE_QTEST_BACKEND=rtl` it uses the RTL backend: `wait_until` then also waits up to 10 s in real time, and
-`fault_hooks` is skipped because it relies on exact virtual-clock timing. It has twelve cases (eleven with the RTL
+`fault_hooks` is skipped because it relies on exact virtual-clock timing. It has thirteen cases (twelve with the RTL
 backend):
 
 - `ids_and_defaults`
@@ -148,5 +161,9 @@ backend):
 - `stall_release`: clearing `x-fault-stall` completes a held descriptor without the virtual clock moving
 - `irq_unmask_pending`: unmasking a pending DONE or ERROR sends the MSI-X at once
 - `fault_hooks`, which covers the delay, drop-irq and stall hooks plus a masked interrupt
+- `fault_error`, on both backends: an undefined code is rejected, and CTRL.RESET leaves an armed hook armed.
+  With `x-fault-stall` set, two queued descriptors do not start and the hook stays armed. After the stall is
+  released the first fails with error 5 and IRQ ERROR, COMPLETED_SEQ does not advance, C is untouched and the
+  property reads 0. After CTRL.RESET and re-ringing, both descriptors complete bit-exact
 
 Expected C values come from `mxdot_ref` + `fp32_add_rne`.

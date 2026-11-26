@@ -1,0 +1,261 @@
+From 95c840404b306d409e6efbac266d76641ee55cfa Mon Sep 17 00:00:00 2001
+From: mxcore-dev <dev@localhost>
+Date: Thu, 26 Nov 2026 01:06:25 -0800
+Subject: [PATCH] mxcore-accel: add a test-only x-fault-error hook
+
+x-fault-error is a uint32 QOM property, default 0. A non-zero value must be
+an error code the device already reports (1, 2, 4 or 5); qom-set rejects any
+other value. The next descriptor that starts fails with that code before any
+DMA and before a backend sees the job, the same way a real error of that
+descriptor does, and the property then reads back 0. x-fault-stall delays
+that start. CTRL.RESET does not disarm a hook that has not fired.
+
+The fault_error qtest arms the hook, rings two descriptors, and checks the
+error, the one-shot, rejection of an undefined code, and bit-exact completion
+of both descriptors after CTRL.RESET.
+---
+ hw/misc/mxcore_accel.c          |  57 ++++++++++++++++
+ tests/qtest/mxcore-accel-test.c | 113 ++++++++++++++++++++++++++++++++
+ 2 files changed, 170 insertions(+)
+
+diff --git a/hw/misc/mxcore_accel.c b/hw/misc/mxcore_accel.c
+index d261433..deac9e8 100644
+--- a/hw/misc/mxcore_accel.c
++++ b/hw/misc/mxcore_accel.c
+@@ -24,6 +24,7 @@
+ #include "qemu/bswap.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "hw/pci/pci_device.h"
+ #include "hw/pci/pcie.h"
+ #include "hw/pci/msix.h"
+@@ -102,6 +103,7 @@ struct MxcoreState {
+     uint32_t fault_delay_ms;
+     bool fault_drop_irq;
+     bool fault_stall;
++    uint32_t fault_error;       /* one-shot: next descriptor that starts fails with this code; 0 = off */
+ };
+ 
+ static uint32_t mx_c_dot(void *opaque, const uint8_t a[16], uint8_t sa, const uint8_t b[16], uint8_t sb)
+@@ -185,6 +187,19 @@ static void mx_start(MxcoreState *s)
+ {
+     uint8_t d[DESC_SIZE];
+ 
++    /*
++     * Test-only, one-shot, and before any DMA or the backend. mx_bh does not call this while
++     * x-fault-stall is set, so a stall delays the start this hook watches. CTRL.RESET does not
++     * clear fault_error: the hooks are not register state.
++     */
++    if (s->fault_error) {
++        uint32_t code = s->fault_error;
++
++        s->fault_error = 0;
++        mx_set_error(s, code);
++        return;
++    }
++
+     if (!mx_ring_ok(s)) {
+         mx_set_error(s, ERR_RING);
+         return;
+@@ -520,6 +535,46 @@ static void mx_set_stall(Object *obj, bool v, Error **errp)
+     }
+ }
+ 
++/* 0 is off. Any other value must be an error code this device already reports. */
++static bool mx_fault_error_ok(uint32_t code)
++{
++    switch (code) {
++    case ERR_NONE:
++    case ERR_BAD_SIZE:
++    case ERR_DMA:
++    case ERR_RING:
++    case ERR_BACKEND:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void mx_get_fault_error(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    uint32_t value = MXCORE_ACCEL(obj)->fault_error;
++
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void mx_set_fault_error(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (!mx_fault_error_ok(value)) {
++        error_setg(errp,
++                   "mxcore-accel: x-fault-error %u is not an error code the device reports",
++                   value);
++        return;
++    }
++    MXCORE_ACCEL(obj)->fault_error = value;
++}
++
+ /*
+  * backend=rtl: load the Verilated mx_dot library (property rtl-lib, else $MXCORE_RTL_LIB) and
+  * make a model instance. The library is C++ but exports a C ABI, so QEMU stays a C program.
+@@ -657,6 +712,8 @@ static void mx_instance_init(Object *obj)
+     object_property_add_uint32_ptr(obj, "x-fault-delay-ms", &s->fault_delay_ms, OBJ_PROP_FLAG_READWRITE);
+     object_property_add_bool(obj, "x-fault-drop-irq", mx_get_drop_irq, mx_set_drop_irq);
+     object_property_add_bool(obj, "x-fault-stall", mx_get_stall, mx_set_stall);
++    object_property_add(obj, "x-fault-error", "uint32",
++                        mx_get_fault_error, mx_set_fault_error, NULL, NULL);
+ }
+ 
+ static const Property mx_props[] = {
+diff --git a/tests/qtest/mxcore-accel-test.c b/tests/qtest/mxcore-accel-test.c
+index 9b43d1f..3975a7b 100644
+--- a/tests/qtest/mxcore-accel-test.c
++++ b/tests/qtest/mxcore-accel-test.c
+@@ -8,6 +8,7 @@
+ #include "libqtest.h"
+ #include "libqos/pci.h"
+ #include "libqos/pci-pc.h"
++#include "qobject/qdict.h"
+ #include "hw/pci/pci_regs.h"
+ #include "hw/misc/mxcore_accel_regs.h"
+ #include "../../hw/misc/mxdot_ref.h"
+@@ -72,6 +73,27 @@ static void set_fault(Mx *m, const char *prop, const char *json_value)
+     }
+ }
+ 
++static uint32_t qom_u32(Mx *m, const char *prop)
++{
++    QDict *rsp = qtest_qmp(m->qts,
++        "{'execute':'qom-get','arguments':{'path':%s,'property':%s}}",
++        QOM_PATH, prop);
++    g_assert(qdict_haskey(rsp, "return"));
++    int64_t v = qdict_get_int(rsp, "return");
++    qobject_unref(rsp);
++    g_assert_cmpint(v, >=, 0);
++    g_assert_cmpint(v, <=, 0xffffffff);
++    return (uint32_t)v;
++}
++
++static void assert_qom_rejected(Mx *m, const char *prop, int value)
++{
++    QDict *err = qtest_qmp_assert_failure_ref(m->qts,
++        "{'execute':'qom-set','arguments':{'path':%s,'property':%s,'value':%d}}",
++        QOM_PATH, prop, value);
++    qobject_unref(err);
++}
++
+ /* MSI-X vector 0 writes MSI_DATA to MSI_GPA (plain RAM), so the test can observe interrupts. */
+ static void msix_setup(Mx *m)
+ {
+@@ -711,6 +733,96 @@ static void test_irq_unmask_pending(void)
+     mx_stop(&m);
+ }
+ 
++/*
++ * x-fault-error is test-only and one-shot. An undefined code is rejected. The next descriptor
++ * that actually starts fails with that code before any DMA: ERROR, IRQ ERROR, C untouched,
++ * COMPLETED_SEQ unchanged, and the property reads 0 afterwards. A stall holds the start, so the
++ * hook stays armed until the stall is released. CTRL.RESET does not disarm a hook that has not
++ * fired. After CTRL.RESET and re-ringing, both descriptors complete bit-exact.
++ */
++static void test_fault_error(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, 0);
++    assert_qom_rejected(&m, "x-fault-error", 3);   /* reserved, not a reported code */
++    assert_qom_rejected(&m, "x-fault-error", 6);
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, 0);
++
++    set_fault(&m, "x-fault-error", "5");
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, ERR_BACKEND);
++    assert_qom_rejected(&m, "x-fault-error", 6);   /* a rejected set leaves the armed value */
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, ERR_BACKEND);
++
++    /* Armed, nothing started: CTRL.RESET does not disarm the hook. */
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmphex(rd(&m, MX_CTRL), ==, CTRL_ENABLE);
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, ERR_BACKEND);
++
++    g_autofree uint32_t *want0 = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++    g_autofree uint32_t *want1 = load_case(&m, A_GPA + 0x10000, B_GPA + 0x10000, 2, 2, 64);
++    fill_c(&m, C_GPA, 2, 2, 0xA5);
++    fill_c(&m, C_GPA + 0x1000, 2, 2, 0xA5);
++
++    /* Stall: the descriptors are queued but not started, so the hook does not fire. */
++    set_fault(&m, "x-fault-stall", "true");
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    put_desc(&m, 1, A_GPA + 0x10000, B_GPA + 0x10000, C_GPA + 0x1000, 2, 2, 64, 2);
++    wr(&m, MX_RING_TAIL, 2);
++    qtest_clock_step(m.qts, 10 * 1000 * 1000);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_NONE);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_PROGRESS), ==, 0);
++    g_assert_true(c_is_pattern(&m, C_GPA, 2, 2, 0xA5));
++    g_assert_true(c_is_pattern(&m, C_GPA + 0x1000, 2, 2, 0xA5));
++    g_assert_false(msi_fired(&m));
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, ERR_BACKEND);
++
++    /* The first descriptor to start after the stall is released fails. The second does not run. */
++    set_fault(&m, "x-fault-stall", "false");
++    qtest_clock_step(m.qts, 10 * 1000 * 1000);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_BACKEND);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, STATUS_ERROR);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_ERROR);
++    g_assert_true(msi_fired(&m));
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 2);
++    g_assert_cmphex(rd(&m, MX_PROGRESS), ==, 0);
++    g_assert_true(c_is_pattern(&m, C_GPA, 2, 2, 0xA5));
++    g_assert_true(c_is_pattern(&m, C_GPA + 0x1000, 2, 2, 0xA5));
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, 0);
++    qtest_clock_step(m.qts, 10 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_BACKEND);
++
++    /* CTRL.RESET, then both descriptors again: they complete bit-exact, and the hook stays off. */
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmphex(rd(&m, MX_CTRL), ==, CTRL_ENABLE);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_NONE);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 0);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, 0);
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    put_desc(&m, 1, A_GPA + 0x10000, B_GPA + 0x10000, C_GPA + 0x1000, 2, 2, 64, 2);
++    wr(&m, MX_RING_TAIL, 2);
++    g_assert_true(wait_seq(&m, 2, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA, want0, 2, 2);
++    assert_c(&m, C_GPA + 0x1000, want1, 2, 2);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 2);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_NONE);
++    g_assert_cmphex(rd(&m, MX_STATUS) & STATUS_ERROR, ==, 0);
++    g_assert_cmpuint(qom_u32(&m, "x-fault-error"), ==, 0);
++    mx_stop(&m);
++}
++
+ static void test_fault_hooks(void)
+ {
+     Mx m;
+@@ -777,6 +889,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/mxcore-accel/reset_inflight", test_reset_inflight);
+     qtest_add_func("/mxcore-accel/stall_release", test_stall_release);
+     qtest_add_func("/mxcore-accel/irq_unmask_pending", test_irq_unmask_pending);
++    qtest_add_func("/mxcore-accel/fault_error", test_fault_error);
+     /* Exact virtual-clock timing; with the RTL worker thread, completion also depends on real time. */
+     if (!backend_rtl()) {
+         qtest_add_func("/mxcore-accel/fault_hooks", test_fault_hooks);
