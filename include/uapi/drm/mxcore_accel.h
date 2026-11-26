@@ -2,9 +2,10 @@
 /*
  * mxcore-accel DRM accel uapi (device node /dev/accel/accelN).
  *
- * Buffers are DMA-contiguous GEM objects. A/B hold MXFP4 blocks in 32-byte slots (16 bytes of E2M1 elements,
- * 1 byte E8M0 scale, 15 bytes zero): A is M rows x K/32 blocks, B is N columns x K/32 blocks. C receives the
- * row-major M x N binary32 result. See docs/device.md.
+ * Buffers are DMA-contiguous GEM objects. A/B hold MXFP4 blocks in 32-byte slots (16 bytes of
+ * E2M1 elements, 1 byte E8M0 scale, 15 bytes zero): A is M rows x K/32 blocks, B is N columns x
+ * K/32 blocks. C receives the row-major M x N binary32 result, little-endian. See
+ * docs/device.md.
  */
 #ifndef _UAPI_DRM_MXCORE_ACCEL_H
 #define _UAPI_DRM_MXCORE_ACCEL_H
@@ -35,9 +36,10 @@ struct drm_mxcore_bo_mmap_offset {
 };
 
 /*
- * Queue C = A x B. Limits: 1 <= m, n <= 256; 32 <= k <= 4096, k % 32 == 0; a/b offsets 32-byte aligned,
- * c offset 4-byte aligned; every operand must lie inside its buffer. Anything else is -EINVAL before the
- * device is touched. The buffers stay alive until the job finishes, even if their handles are closed.
+ * Queue C = A x B. Limits: 1 <= m, n <= 256; 32 <= k <= 4096, k % 32 == 0; a/b offsets 32-byte
+ * aligned, c offset 4-byte aligned; every operand must lie inside its buffer. An unknown handle
+ * is -ENOENT; anything else is -EINVAL before the device is touched. The buffers stay alive
+ * until the job finishes, even if their handles are closed.
  */
 struct drm_mxcore_submit {
 	__u32 a_handle;
@@ -55,9 +57,15 @@ struct drm_mxcore_submit {
 };
 
 /*
- * Wait for job @seq. timeout_ns < 0 waits forever, 0 polls. The ioctl returns 0 and reports the job in
- * @status: 0 done, -ETIMEDOUT not finished yet, -EIO the job was lost (device error or reset).
+ * Wait for job @seq. timeout_ns < 0 waits forever, 0 polls. The ioctl returns 0 and reports the
+ * job in @status:
+ *   0          done, C is valid;
+ *   -ETIMEDOUT not finished within timeout_ns (never returned when timeout_ns < 0);
+ *   -EIO       the job failed: it hung and the device was reset, or the device reported an
+ *              error; C is not valid;
+ *   -ENODEV    the device was removed while the job was queued or running.
  * An interrupted wait returns -EINTR/-ERESTARTSYS; a seq never handed out returns -EINVAL.
+ * A seq handed out to another open file reports 0 at once.
  */
 struct drm_mxcore_wait {
 	__u64 seq;

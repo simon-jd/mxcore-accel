@@ -14,8 +14,9 @@
  *     MXCORE_MAX_EXTENSIONS times).
  *  2. Otherwise pause the scheduler's work queue, mask and drain the IRQ, CTRL.RESET the
  *     device, retire whatever had finished before the reset (COMPLETED_SEQ survives it), and
- *     fail the job at the ring head (the guilty one) with -ETIMEDOUT (or -EIO after a device
- *     error).
+ *     fail the job at the ring head (the guilty one) with -EIO, after a hang as after a device
+ *     error. WAIT then reports -EIO for it; -ETIMEDOUT is left to mean "not finished within
+ *     timeout_ns" (uapi). The kernel log and the debugfs counters tell a hang from an error.
  *  3. Rebuild the ring: re-program it and write the descriptors of the remaining (innocent)
  *     jobs again, in order and with their original seqs. Their hardware fences are untouched,
  *     so nothing violates the dma_fence rules the deprecated drm_sched_resubmit_jobs()
@@ -136,7 +137,6 @@ static void mxcore_reset_and_replay(struct mxcore_dev *mx)
 	LIST_HEAD(list);
 	u64 guilty_seq = 0;
 	u32 hw_err, replayed;
-	int err;
 
 	drm_sched_wqueue_stop(&mx->sched);
 
@@ -147,7 +147,6 @@ static void mxcore_reset_and_replay(struct mxcore_dev *mx)
 	mx_wr(mx, MXCORE_CTRL, MXCORE_CTRL_RESET);
 	mxcore_retire_done(mx);
 	hw_err = xchg(&mx->hw_err, 0);
-	err = hw_err ? -EIO : -ETIMEDOUT;
 
 	spin_lock_irq(&mx->job_lock);
 	guilty = list_first_entry_or_null(&mx->inflight, struct mxcore_job, node);
@@ -157,7 +156,7 @@ static void mxcore_reset_and_replay(struct mxcore_dev *mx)
 		mx->inflight_cnt--;
 	}
 	spin_unlock_irq(&mx->job_lock);
-	mxcore_signal_jobs(&list, err);
+	mxcore_signal_jobs(&list, -EIO);
 
 	replayed = mxcore_replay(mx);
 	mutex_unlock(&mx->ring_lock);
