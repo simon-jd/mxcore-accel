@@ -28,7 +28,8 @@
 
 static unsigned int job_timeout_ms = 500;
 module_param(job_timeout_ms, uint, 0444);
-MODULE_PARM_DESC(job_timeout_ms, "A job running longer than this resets the device (default 500)");
+MODULE_PARM_DESC(job_timeout_ms,
+		 "Check a job that runs longer than this; reset only if it neither finished nor made progress (default 500)");
 
 static const char *mxcore_fence_driver_name(struct dma_fence *f)
 {
