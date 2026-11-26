@@ -38,12 +38,22 @@ depend on it.
 | Driver (`driver/`): uapi, validation, job lifetime, ring, IRQ path, timeout/reset/replay, progress-aware timeout | DRM accel core, GEM DMA helpers, `drm_sched`, `dma_fence`, `dma_resv` |
 | Guest harness: initramfs, test programs, serial verdicts, KASAN/KCSAN triage, host-controlled fault injection over QMP | Linux 7.3.6 (KASAN, KCSAN, lockdep, kmemleak), KVM, busybox |
 
+## Requirements
+
+- An x86-64 Linux host with KVM (`/dev/kvm`, which `devbox/run.sh` passes to every step) and Docker usable without
+  sudo. The devbox image is built on first use.
+- On the host: bash, git, curl, tar with xz support, and sha256sum. `scripts/fetch-sources.sh` runs on the host.
+- Network access for the first fetch (QEMU from gitlab.com, Linux from cdn.kernel.org), the devbox image build, and
+  the meson subprojects that QEMU's build downloads.
+- H1's repository, checked out as `mxcore` next to this repository's main checkout or pointed to by `$MXCORE_H1`, and
+  containing commit `3e73790` (see `docs/versions.md`). It is only read, through git.
+
 ## Try it
 
-Everything runs in the devbox container (`devbox/`), from any checkout location (a git worktree too; H1's repository is
-found by `scripts/h1-path.sh`, `$MXCORE_H1` overrides it). `scripts/check-all.sh --clean` rebuilds from scratch and runs
-every suite (about 10 minutes on a 32-thread host, mostly the two kernels and three guest runs; logs in
-`out/check/`). Step by step:
+Apart from `scripts/fetch-sources.sh`, everything runs in the devbox container (`devbox/`), from any checkout location
+(a git worktree too; H1's repository is found by `scripts/h1-path.sh`, `$MXCORE_H1` overrides it).
+`scripts/check-all.sh --clean` rebuilds from scratch and runs every suite (about 10 minutes on a 32-thread host, mostly
+the two kernels and three guest runs; logs in `out/check/`). Step by step:
 
 ```
 scripts/fetch-sources.sh                          # QEMU v10.2.4 and Linux 7.3.6 into third_party/ (pinned, docs/versions.md)
