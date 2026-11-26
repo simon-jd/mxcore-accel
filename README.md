@@ -14,11 +14,16 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | C reference vs host-double oracle | 6,000,036 checks, 0 failures |
 | RTL backend (Verilated H1 `mx_dot`, ARCH=1) vs the same vectors | 101,283 / 101,283 identical (H1 `3e73790`; `make rtl-test`) |
 | QEMU qtests | 6/6 with C, 5/5 with RTL (fault-timing test is C only) |
-| Guest suite: KASAN + lockdep + kmemleak kernel | 11/11 with C, 11/11 with RTL; no splats, no leaks |
-| Guest suite: KCSAN kernel | 11/11, no data races in our code |
-| 256×256×4096 GEMM, submit to done | 348 ms with C, 8.6 s with RTL (25×), both bit-exact |
-| 60 s stress (kills, stalls, dropped IRQs, delay changes) | 7,572 jobs ok with C, 3,129 with RTL; every fault recovered |
-| Hang recovery | guilty job `-ETIMEDOUT` at ~500 ms, innocent queued job replayed and correct ~15 ms later |
+| Guest suite: KASAN + lockdep + kmemleak kernel | 12/12 with C, 12/12 with RTL; no splats, no leaks |
+| Guest suite: KCSAN kernel | 12/12, no KCSAN reports |
+| 256×256×4096 GEMM, submit to done | 605 ms with C, 9.8 s with RTL (16×), both bit-exact (host under load, see below) |
+| 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,897 jobs ok with C, 2,545 with RTL; 13 resets and 32–36 lost IRQs recovered per run, all checks bit-exact |
+| Hang recovery | guilty job `-ETIMEDOUT` at ~555 ms (500 ms timeout + 50 ms progress probe), innocent queued job replayed and correct 14–57 ms later; a job that stalls mid-flight is reset ~530 ms after it stopped |
+
+Guest and qtest numbers come from `scripts/check-all.sh --clean` run in a clean worktree on 2026-11-25 (serial logs
+`out/serial-c-kasan.log`, `out/serial-c-kcsan.log`, `out/serial-rtl-kasan.log`). The host's load average was about
+35 during that run, from other work on the machine, so wall times are slower than on an idle host. The pass/fail
+results do not depend on it.
 
 ## Ours vs reused
 

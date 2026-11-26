@@ -4,6 +4,10 @@
 out-of-tree DRM accel driver and gets results bit-exact to the `mx_dot` contract with either backend: our C
 reference or H1's RTL, Verilated. Every suite passes after a clean rebuild (`scripts/check-all.sh --clean`).
 
+*Note added 2026-11-25:* this is the 2026-11-24 snapshot. The independent review's fixes (`docs/review/fix-notes.md`)
+add a 12th guest test (`test_stall_inflight`) and change the timeout probe. Current numbers are in `README.md` and
+`docs/results/`.
+
 ## What was built, beyond Phase 1 (`docs/review/phase1.md`)
 
 - **drm_sched (Task 7).** Jobs go through a `drm_sched` entity per file. `run_job` writes the descriptor and

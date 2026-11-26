@@ -1,6 +1,6 @@
 # Fault handling results (Task 7)
 
-Linux 7.3.6 guest, QEMU 10.2.4 with the `mxcore-accel` device, run on 2026-11-24. The guest test sets device fault
+Linux 7.3.6 guest, QEMU 10.2.4 with the `mxcore-accel` device, run on 2026-11-25. The guest test sets device fault
 hooks (`x-fault-stall`, `x-fault-drop-irq`, `x-fault-delay-ms`) through `tests/guest/hostctl`, which forwards to
 `scripts/qmp.py serve` on the host over the second serial port. The job timeout is `job_timeout_ms=500` (the default).
 
@@ -14,11 +14,14 @@ does this:
 1. **Lost interrupt.** If `COMPLETED_SEQ` already covers the job and the device reports no error, the device did the
    work and only the MSI went missing. The handler retires the finished jobs, increments `lost_irqs` and returns
    `NO_HANG`. Nothing is reset.
-   - *Slow, not hung* (added in Task 8 for the RTL backend). If the `PROGRESS` register (blocks computed) moved
-     since `run_job`, or since the last extension, the handler returns `NO_HANG`. The job gets another period,
-     at most `MXCORE_MAX_EXTENSIONS` (120) times, about 60 s, and debugfs counts these as `extensions`.
-     PROGRESS is device-wide, so a job queued behind others can get one extension for its predecessors' work.
-     A truly hung job is still reset one period later.
+   - *Slow, not hung* (added in Task 8 for the RTL backend). At the timeout the handler reads the `PROGRESS`
+     register (blocks computed), sleeps `MXCORE_PROGRESS_PROBE_MS` (50 ms) and reads it again. If it moved, the
+     device is still working through the ring, so the handler returns `NO_HANG`. The job gets another period, at
+     most `MXCORE_MAX_EXTENSIONS` (120) times, about 60 s, and debugfs counts these as `extensions`. If it did not
+     move, the handler checks once more whether the job finished during the probe, and otherwise resets. A job that
+     made progress and then stalled is therefore reset at the first timeout after it stopped (`test_stall_inflight`).
+     Until the review fix, the handler compared against a value saved in `run_job`, which gave such a job one extra
+     period.
 2. **Hang or device error.** The IRQ thread calls `drm_sched_fault` when it sees ERROR, so this path starts right away
    in that case. The handler then:
    - pauses the scheduler work queue;
@@ -33,17 +36,22 @@ does this:
 
 ## Results
 
-All 11 guest tests passed on both kernels. There were no KASAN, lockdep, kmemleak or WARN reports, and no KCSAN
-report touched the driver, DRM, dma-fence or `drm_sched`. Serial logs: `build/serial-kasan.log` and
-`build/serial-kcsan.log`.
+Source: `scripts/check-all.sh --clean` in a clean worktree on 2026-11-25 (the review-fix regression). All 12 guest
+tests passed in all three suites: C backend on the KASAN and the KCSAN kernel, RTL backend on the KASAN kernel. There
+were no KASAN, lockdep, kmemleak, WARN, hung-task or RCU-stall reports and no KCSAN reports at all. Serial logs:
+`out/serial-c-kasan.log`, `out/serial-c-kcsan.log`, `out/serial-rtl-kasan.log`.
 
-| Test | KASAN + lockdep + kmemleak | KCSAN |
-|---|---|---|
-| `test_lost_irq` | recovered after 503 ms without a reset, next 4 jobs in 0 ms | 503 ms, next 4 in 1 ms |
-| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 501 ms, replayed job ok at 513 ms | 502 ms / 518 ms |
-| `test_kill_inflight` | victim killed with 8 jobs on the ring, bystander ok, kmemleak clean | same |
-| `test_stress_mixed` (60 s) | 8037 ok, 5 `-ETIMEDOUT`, 0 `-EIO`, 1239 abandoned; 49 kills, 24 stalls, 39 IRQ drops; 5 resets, 41 lost IRQs recovered; kmemleak clean | 7814 ok, 5 `-ETIMEDOUT`, 1211 abandoned; 6 resets, 41 lost IRQs |
-| the 7 phase-1 tests | pass | pass |
+| Test | C, KASAN + lockdep + kmemleak | C, KCSAN | RTL, KASAN |
+|---|---|---|---|
+| `test_lost_irq` | recovered after 502 ms without a reset, next 4 jobs in 0 ms | 504 ms, next 4 in 1 ms | 504 ms, next 4 in 4 ms |
+| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 554 ms, replayed job ok at 611 ms | 556 ms / 576 ms | 553 ms / 567 ms |
+| `test_stall_inflight` | reset 530 ms after the device stopped, 0 extensions | 528 ms, 0 | 531 ms, 0 |
+| `test_kill_inflight` | victim killed with 8 jobs on the ring, bystander ok, kmemleak clean | same | same |
+| `test_stress_mixed` (60 s) | 5897 ok, 10 `-ETIMEDOUT`, 0 `-EIO`, 971 abandoned; 44 kills, 21 stalls (7 of them >= 800 ms), 34 IRQ-drop windows; 13 resets, 36 lost IRQs recovered; kmemleak clean | 5353 ok, 12 `-ETIMEDOUT`, 908 abandoned; 13 resets, 35 lost IRQs | 2545 ok, 10 `-ETIMEDOUT`, 435 abandoned; 13 resets, 32 lost IRQs |
+| the 7 phase-1 tests | pass | pass | pass |
+
+The guilty job's time is the 500 ms timeout plus the 50 ms progress probe. The host's load average was about 35 during
+this run, which widens the replay times.
 
 The stress test checks every job that returns status 0 against the C reference, bit for bit. At the end it requires
 that no jobs are in flight, the BO count is back to its starting value, `STATUS` and `ERROR_CODE` are 0, and a
@@ -73,8 +81,8 @@ second KCSAN run had no reports at all.
   - If it was innocent, it was replayed and finishes normally.
 - **`-ETIMEDOUT` rather than `-EIO` for a stalled job.** The plan allowed `-EIO` or completion. The driver uses
   `-ETIMEDOUT` for a hang and keeps `-EIO` for errors the device reports, so user space can tell the two apart.
-- **Separate test scripts.** There are four test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
-  `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of one `test_faults.sh`, so each one passes or fails on its
+- **Separate test scripts.** There are five test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
+  `test_stall_inflight.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of one `test_faults.sh`, so each one passes or fails on its
   own in `tests/guest/list`.
 
 ## Limits
