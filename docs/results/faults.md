@@ -42,7 +42,7 @@ does this:
 Source: `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean` in a clean worktree at
 `c43373e` on 2026-11-25 (the recheck-fix regression, summary `out/fix-wt-check.log`). All 13 guest
 tests passed in all three suites: C backend on the KASAN and the KCSAN kernel, RTL backend on the KASAN kernel. There
-were no KASAN, lockdep, kmemleak, WARN, hung-task or RCU-stall reports and no KCSAN reports at all. Serial logs:
+were no KASAN, lockdep, kmemleak, WARN, hung-task or RCU-stall reports and no KCSAN reports in driver, DRM or dma-fence code (see the end of this section). Serial logs:
 `out/serial-c-kasan.log`, `out/serial-c-kcsan.log`, `out/serial-rtl-kasan.log`.
 
 | Test | C, KASAN + lockdep + kmemleak | C, KCSAN | RTL, KASAN |
@@ -66,6 +66,14 @@ The first KCSAN run had one report, a data race in the tty layer (`copy_from_rea
 from the guest console reading stdin. It did not involve the driver. `scripts/run-vm.sh` now sorts KCSAN reports and
 fails only on those whose stacks touch our code or the DRM/fence code it uses; it lists the others in its output. The
 second KCSAN run had no reports at all.
+
+The round-2 recheck's first C/KCSAN run had one report, `data-race in __synchronize_hardirq / handle_irq_event`:
+the 8250 UART's `synchronize_irq` (a guest `stty` closing the serial port) racing that same IRQ's handler. Both
+accesses are in core IRQ/serial code. The driver appeared only below `asm_common_interrupt`, as the task the UART
+interrupt happened to land on (`mxcore_wait_ioctl` sleeping in `dma_fence_wait_timeout`), and the old filter wrongly
+counted that as ours. `scripts/check-serial.sh` now ignores frames below an interrupt-entry frame
+(`asm_common_interrupt`, `asm_sysvec_*`); `scripts/test-check-serial.sh` covers this report and the cases that
+must still fail. So the claim is "no KCSAN reports in driver, DRM or dma-fence code", not "no KCSAN reports".
 
 ## Where this differs from the plan
 

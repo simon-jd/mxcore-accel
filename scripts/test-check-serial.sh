@@ -25,4 +25,33 @@ expect splat ubsan       'UBSAN: shift-out-of-bounds in drivers/accel/mxcore/mxc
 expect splat rcu_stall   'rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:'
 expect splat soft_lockup 'watchdog: BUG: soft lockup - CPU#1 stuck for 26s! [mxgemm_test:90]'
 expect pass  kcsan_other 'BUG: KCSAN: data-race in n_tty_receive_buf_common / n_tty_write'
+# A KCSAN report is only ours if a driver/DRM frame is in an access's own stack, not in the context an interrupt
+# landed on (below asm_common_interrupt / asm_sysvec_*). The first case is the real report from recheck I-1.
+kcsan_report() {   # kcsan_report <frames of the write access, '|'-separated> <frames of the read access>
+    local t='[   73.658892] '
+    printf '%s==================================================================\n' "$t"
+    printf '%sBUG: KCSAN: data-race in __synchronize_hardirq / handle_irq_event\n%s\n' "$t" "$t"
+    printf '%swrite to 0xffff91ab81084400 of 4 bytes by interrupt on cpu 1:\n' "$t"
+    echo "$1" | tr '|' '\n' | sed "s/^/$t /"
+    printf '%s\n%sread to 0xffff91ab81084400 of 4 bytes by task 837 on cpu 0:\n' "$t" "$t"
+    echo "$2" | tr '|' '\n' | sed "s/^/$t /"
+    printf '%s\n%svalue changed: 0x1d440200 -> 0x1d400200\n%s\n' "$t" "$t" "$t"
+    printf '%sReported by Kernel Concurrency Sanitizer on:\n' "$t"
+    printf '%sCPU: 0 UID: 0 PID: 837 Comm: stty Tainted: G           O        7.3.6 #1\n' "$t"
+}
+IRQ_TOP='handle_irq_event+0xbc/0xe0|handle_edge_irq+0x1dd/0x3c0|__common_interrupt+0x48/0x130|common_interrupt+0x7a/0x90'
+INTERRUPTED='_raw_spin_unlock_irqrestore+0x2a/0x50|dma_fence_default_wait+0x3ac/0x500|dma_fence_wait_timeout+0x1c2/0x6b0'
+INTERRUPTED="$INTERRUPTED"'|mxcore_wait_ioctl+0xde/0x260 [mxcore_accel]|drm_ioctl_kernel+0xea/0x180|drm_ioctl+0x30f/0x640'
+INTERRUPTED="$INTERRUPTED"'|__x64_sys_ioctl+0xc2/0x110|do_syscall_64+0x116/0x530|entry_SYSCALL_64_after_hwframe+0x77/0x7f'
+SERIAL_CLOSE='__synchronize_hardirq+0x5c/0x110|__synchronize_irq+0x3a/0x150|synchronize_irq+0x16/0x20'
+SERIAL_CLOSE="$SERIAL_CLOSE"'|serial8250_do_shutdown+0x2df/0x650|uart_close+0x40/0x110|tty_release+0x1d4/0x9e0'
+expect pass  kcsan_irq_interrupted \
+    "$(kcsan_report "$IRQ_TOP|asm_common_interrupt+0x26/0x40|$INTERRUPTED" "$SERIAL_CLOSE")"
+expect pass  kcsan_sysvec_interrupted \
+    "$(kcsan_report "$IRQ_TOP|asm_sysvec_apic_timer_interrupt+0x1a/0x20|$INTERRUPTED" "$SERIAL_CLOSE")"
+expect splat kcsan_driver_irq \
+    "$(kcsan_report "mxcore_irq+0x30/0x90 [mxcore_accel]|$IRQ_TOP|asm_common_interrupt+0x26/0x40|$INTERRUPTED" "$SERIAL_CLOSE")"
+expect splat kcsan_driver_task \
+    "$(kcsan_report "$IRQ_TOP|asm_common_interrupt+0x26/0x40|_raw_spin_unlock_irqrestore+0x2a/0x50" "$INTERRUPTED")"
+expect splat kcsan_driver_header 'BUG: KCSAN: data-race in mxcore_job_run / mxcore_irq'
 if [ $fail = 0 ]; then echo "test-check-serial: PASS"; else echo "test-check-serial: FAIL"; exit 1; fi
