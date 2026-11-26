@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 
 #include <drm/drm_device.h>
@@ -58,7 +59,23 @@ struct mxcore_dev {
 	atomic_t extensions;		/* timeouts let run on because PROGRESS moved */
 	atomic_t timeout_calls;		/* mxcore_timedout_job entries, any outcome */
 	atomic_t probe_finished;	/* timeouts whose job finished during the progress probe */
+	atomic_t error_resets;		/* resets caused by a latched device error */
+
+	/*
+	 * Ring-head watchdog. wd_stamp, wd_seq, wd_progress and wd_calls are
+	 * only touched under ring_lock. The IRQ thread publishes wd_err_calls
+	 * with a barrier before hw_err.
+	 */
+	struct delayed_work wd_work;
+	unsigned long wd_stamp;		/* jiffies when the hang clock last started */
+	u64 wd_seq;			/* COMPLETED_SEQ at wd_stamp */
+	u32 wd_progress;		/* PROGRESS at wd_stamp */
+	int wd_calls;			/* timeout_calls at wd_stamp */
+	atomic_t wd_err_calls;		/* timeout_calls when the pending hw_err was latched */
 };
+
+/* Hang window, milliseconds. The rule is the comment at the top of mxcore_reset.c. */
+extern unsigned int job_timeout_ms;
 
 /* A job whose timeout fires while the device still makes progress gets at most this many more. */
 #define MXCORE_MAX_EXTENSIONS	120
@@ -137,5 +154,10 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *sched_job);
 void mxcore_cancel_job(struct drm_sched_job *sched_job);
 void mxcore_hw_start(struct mxcore_dev *mx);
 void mxcore_job_cancel_all(struct mxcore_dev *mx, int error);
+void mxcore_watchdog_init(struct mxcore_dev *mx);
+void mxcore_watchdog_shutdown(struct mxcore_dev *mx);
+void mxcore_watchdog_note_push(struct mxcore_dev *mx, bool first_on_ring);
+void mxcore_watchdog_kick(struct mxcore_dev *mx);
+void mxcore_watchdog_restart(struct mxcore_dev *mx);
 
 #endif
