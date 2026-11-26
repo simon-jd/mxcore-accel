@@ -27,7 +27,11 @@ Device-error resets are counted in debugfs as `error_resets`, next to `timeout_c
 
 The watchdog is armed when the ring goes from empty to non-empty, re-armed when the sample sees
 COMPLETED_SEQ or PROGRESS change and after each reset/replay, and kicked (delay 0) from `run_job`
-when a fault is already due and from the error IRQ. It is cancelled with
+when a fault is already due and from the error IRQ. A lost-interrupt no-hang refreshes the
+handler snapshot and does not move the stamp: the poll has usually already restarted the clock
+on that COMPLETED_SEQ and stored `timeout_calls` from before the handler. A slow or
+finished-during-probe verdict does not refresh it; the register change is after the increment,
+and the next sample records both. The watchdog is cancelled with
 `disable_delayed_work_sync` before `drm_sched_fini`, on every probe-failure path after the
 watchdog is initialised, and on remove after unplug, `mxcore_job_cancel_all` and
 `synchronize_irq`. Ring state is sampled under `ring_lock` (then `job_lock` for the inflight

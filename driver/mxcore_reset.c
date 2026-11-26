@@ -17,6 +17,13 @@
  * nobody. A request made while the handler is already running is skipped, so it
  * cannot start a second reset.
  *
+ * That lost-interrupt NO_HANG does not restart the hang clock. The poll usually
+ * sees the new COMPLETED_SEQ first and stores timeout_calls from before the
+ * handler. The handler refreshes only that snapshot, so jobs still on the ring
+ * keep the window the completion opened. A slow or finished-during-probe verdict
+ * is left alone: the register changes after the increment, and the next poll
+ * records the new value with a new stamp.
+ *
  * The drm_sched timeout stays job_timeout_ms. On a quiet ring the handler still runs
  * one period after run_job, which is what reset_while_waiting, stall_inflight and
  * pause_at_timeout measure. The watchdog is what keeps a stream of pushes from
@@ -197,6 +204,11 @@ static bool mxcore_watchdog_hang_due(struct mxcore_dev *mx, u32 inflight)
 	deadline = mx->wd_stamp + mxcore_wd_hang_jiffies();
 	if (!time_after_eq(jiffies, deadline))
 		return false;
+	/*
+	 * Equal unless the handler has entered since the last capture and has not
+	 * refreshed the snapshot. The lost-interrupt path refreshes it without
+	 * moving the stamp. A reset restarts the whole clock instead.
+	 */
 	return atomic_read(&mx->timeout_calls) == mx->wd_calls;
 }
 
@@ -307,6 +319,27 @@ void mxcore_watchdog_kick(struct mxcore_dev *mx)
 	mxcore_watchdog_arm(mx, 0);
 }
 
+/*
+ * Lost-interrupt NO_HANG. A poll that already observed this completion stored
+ * timeout_calls from before this entry and restarted the stamp then. Refresh
+ * the snapshot only, so that window can still expire. No MMIO. Caller does
+ * not hold ring_lock.
+ */
+static void mxcore_watchdog_sync_calls(struct mxcore_dev *mx)
+{
+	u32 inflight;
+
+	mutex_lock(&mx->ring_lock);
+	mx->wd_calls = atomic_read(&mx->timeout_calls);
+	spin_lock_irq(&mx->job_lock);
+	inflight = mx->inflight_cnt;
+	spin_unlock_irq(&mx->job_lock);
+	/* Deadline already passed: ask again. RUNNING suppresses a nested fault. */
+	if (mxcore_watchdog_hang_due(mx, inflight))
+		mxcore_watchdog_arm(mx, 0);
+	mutex_unlock(&mx->ring_lock);
+}
+
 /* Caller holds ring_lock, after replay, with the device enabled again. */
 void mxcore_watchdog_restart(struct mxcore_dev *mx)
 {
@@ -415,6 +448,8 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 			mxcore_reset_and_replay(mx, job);
 			break;
 		}
+	} else {
+		mxcore_watchdog_sync_calls(mx);
 	}
 	/*
 	 * The probe can return SLOW without looking at hw_err again. An error

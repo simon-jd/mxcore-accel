@@ -1090,7 +1090,7 @@ struct load_shm {
     int64_t a_done_ns;
 };
 
-static pid_t load_a, load_b;
+static pid_t load_a, load_b, load_fin;
 
 static int load_flag(int *p)
 {
@@ -1106,6 +1106,7 @@ static void faults_off(void)
 {
     hostctl("qom-set x-fault-stall false");
     hostctl("qom-set x-fault-error 0");
+    hostctl("qom-set x-fault-drop-irq false");
 }
 
 __attribute__((noreturn, format(printf, 1, 2)))
@@ -1118,10 +1119,14 @@ static void load_die(const char *fmt, ...)
         kill(load_a, SIGKILL);
     if (load_b > 0)
         kill(load_b, SIGKILL);
+    if (load_fin > 0)
+        kill(load_fin, SIGKILL);
     if (load_a > 0)
         waitpid(load_a, NULL, 0);
     if (load_b > 0)
         waitpid(load_b, NULL, 0);
+    if (load_fin > 0)
+        waitpid(load_fin, NULL, 0);
     fprintf(stderr, "%s: FAIL: ", test_name);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -1349,6 +1354,127 @@ static void test_error_under_load(void)
     expect_quiescent("error_under_load", bos0);
 }
 
+/*
+ * The head job finishes with its completion IRQ dropped, so the timeout handler takes the
+ * already-finished path, while a second job is already on the ring. That second job is then
+ * stalled and another process keeps submitting. Recovery must still be the hang window measured
+ * from the dropped completion, not from the last push.
+ */
+static void load_dropped(const struct mxcase *cs)
+{
+    int fd = open_node();
+    struct gemm g;
+    uint64_t seq;
+    int st;
+
+    alarm(25);
+    gemm_new(fd, cs, 1, &g);
+    seq = gemm_submit(fd, &g, 0);
+    st = wait_seq(fd, seq, SEC_NS(5));
+    if (st)
+        die("dropped-irq job: status %d, want 0", st);
+    check_c(cs, g.c[0].map, "hang_after_nohang dropped");
+    gemm_close(fd, &g);
+    close(fd);
+    exit(0);
+}
+
+static void test_hang_after_nohang(void)
+{
+    struct mxcase cs;
+    struct load_shm *sh;
+    uint64_t bos0, lost0, calls0, seq0, resets0, base, n;
+    double t_submit;
+    int ws = 0, i, fws = 0;
+
+    load_case("small", &cs);
+    bos0 = reg("bos");
+    lost0 = reg("lost_irqs");
+    calls0 = reg("timeout_calls");
+    seq0 = reg("DONE_SEQ_LO");
+    resets0 = reg("resets");
+    sh = load_shm_new();
+    alarm(40);
+    hostctl("qom-set x-fault-drop-irq true");
+    t_submit = now_ms();
+    load_fin = fork_child();
+    if (!load_fin)
+        load_dropped(&cs);
+    /*
+     * Wait until the device has completed the job and the watchdog has had a sample
+     * (at most job_timeout_ms/4, 125 ms) in which to see COMPLETED_SEQ. The handler
+     * is one period after run_job, so this stays before it on the pre-fix driver too.
+     */
+    for (i = 0; i < 80; i++) {
+        if (reg("timeout_calls") != calls0)
+            load_die("timeout handler ran before the stalled job was queued");
+        if (reg("DONE_SEQ_LO") != seq0 && now_ms() - t_submit >= 160)
+            break;
+        usleep(5000);
+    }
+    if (reg("DONE_SEQ_LO") == seq0 || reg("timeout_calls") != calls0)
+        load_die("dropped completion was not observed before the timeout handler");
+    hostctl("qom-set x-fault-drop-irq false");
+    base = reg("inflight");
+    if (base < 1)
+        load_die("dropped-irq job left the ring before the stall");
+    hostctl("qom-set x-fault-stall true");
+    load_a = fork_child();
+    if (!load_a)
+        load_guilty(sh, &cs);
+    for (i = 0; i < 80; i++) {
+        if (reg("timeout_calls") != calls0)
+            load_die("timeout handler ran before both jobs were on the ring");
+        if (reg("inflight") >= base + 1)
+            break;
+        usleep(5000);
+    }
+    if (reg("inflight") < base + 1)
+        load_die("stalled job was not queued behind the dropped-irq job");
+    /* The already-finished no-hang retires the first job. Only then do pushes start. */
+    for (i = 0; i < 400; i++) {
+        if (reg("lost_irqs") >= lost0 + 1)
+            break;
+        if (reg("resets") != resets0)
+            load_die("reset before the lost-interrupt no-hang");
+        usleep(5000);
+    }
+    if (reg("lost_irqs") < lost0 + 1)
+        load_die("dropped IRQ was not recovered as a lost interrupt");
+    load_b = fork_child();
+    if (!load_b)
+        load_pusher(sh, &cs, "hang_after_nohang");
+    if (!load_wait_ms(load_a, 10000, &ws)) {
+        load_set(&sh->stop, 1);
+        if (waitpid(load_a, &ws, 0) < 0)
+            load_die("waitpid guilty");
+    }
+    load_a = 0;
+    load_set(&sh->stop, 1);
+    if (!WIFEXITED(ws) || WEXITSTATUS(ws))
+        load_die("guilty process failed (exit %d, signal %d)", WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                 WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+    n = __atomic_load_n(&sh->pushes, __ATOMIC_ACQUIRE);
+    if (sh->a_status != -EIO)
+        load_die("guilty status %d, want %d", sh->a_status, -EIO);
+    printf("hang_after_nohang: guilty -EIO after %d ms, %" PRIu64 " jobs pushed meanwhile\n", sh->a_ms, n);
+    fflush(stdout);
+    faults_off();
+    load_set(&sh->go, 1);
+    load_reap_pusher(load_b);
+    if (waitpid(load_fin, &fws, 0) < 0)
+        load_die("waitpid dropped-irq job");
+    load_fin = 0;
+    if (!WIFEXITED(fws) || WEXITSTATUS(fws))
+        load_die("dropped-irq job failed (exit %d, signal %d)", WIFEXITED(fws) ? WEXITSTATUS(fws) : -1,
+                 WIFSIGNALED(fws) ? WTERMSIG(fws) : 0);
+    if (sh->a_ms > 2000 || n < 3)
+        load_die("want <= 2000 ms and >= 3 pushes, got %d ms and %" PRIu64, sh->a_ms, n);
+    if (reg("lost_irqs") < lost0 + 1)
+        load_die("lost_irqs did not record the dropped completion");
+    expect_quiescent("hang_after_nohang", bos0);
+}
+
 /* ---- dispatch ---- */
 
 static const struct test {
@@ -1383,6 +1509,8 @@ static const struct test {
       "stalled head, another process submits: guilty -EIO within 2 s, pushes bit-exact" },
     { "error_under_load", 0, test_error_under_load,
       "device error while another process submits: -EIO via the error path, pushes bit-exact" },
+    { "hang_after_nohang", 0, test_hang_after_nohang,
+      "lost-interrupt no-hang, then a stalled head while another process submits: -EIO within 2 s" },
     { "kill_inflight", 0, test_kill_inflight,
       "SIGKILL a process with 8 jobs on the ring; others unaffected, all freed" },
     { "stress", 1, test_stress,
