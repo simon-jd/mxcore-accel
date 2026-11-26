@@ -646,6 +646,20 @@ static void test_reset_waiting(void)
         if (!(pids[i] = fork_child()))
             reset_waiter(&cs);
     }
+    /*
+     * The stall holds the first job's completion, so nothing leaves the ring before the reset. Both jobs must be on
+     * it before the reset comes: only then is the second one an innocent job the reset has to replay.
+     */
+    uint64_t on_ring = reg("inflight");
+    for (int i = 0; i < 300 && on_ring < 2 && reg("resets") == resets0; i++) {
+        usleep(5000);
+        on_ring = reg("inflight");
+    }
+    if (on_ring < 2) {
+        hostctl("qom-set x-fault-stall false");
+        die("the two jobs were not on the ring together before the reset (inflight %" PRIu64 ", resets +%" PRIu64
+            "): nothing to replay", on_ring, reg("resets") - resets0);
+    }
     /* The stalled job times out and the device is reset; un-stall so the replayed job can finish. */
     uint64_t r = reg_wait("resets", resets0 + 1, 3000);
     hostctl("qom-set x-fault-stall false");
@@ -672,8 +686,8 @@ static void test_reset_waiting(void)
     if (ok != 1 || eio != 1)
         die("want 1 ok (replayed) and 1 -EIO (reset), got %d ok, %d -ETIMEDOUT, %d -EIO", ok, timedout, eio);
     expect_quiescent("reset_waiting", bos0);
-    printf("reset_waiting: %d ok, %d -ETIMEDOUT, %d -EIO, resets %" PRIu64 " -> %" PRIu64 "\n", ok, timedout,
-           eio, resets0, reg("resets"));
+    printf("reset_waiting: %d ok, %d -ETIMEDOUT, %d -EIO, resets %" PRIu64 " -> %" PRIu64 ", both jobs on the ring "
+           "before the reset\n", ok, timedout, eio, resets0, reg("resets"));
 }
 
 /*
@@ -839,15 +853,20 @@ static void kill_bystander(const struct mxcase *cs)
     exit(0);
 }
 
+static uint64_t done_seq(void)
+{
+    return reg("DONE_SEQ_HI") << 32 | reg("DONE_SEQ_LO");
+}
+
 static void test_kill_inflight(void)
 {
     struct mxcase cs;
     load_case("small", &cs);
-    uint64_t bos0 = reg("bos"), done0 = reg("DONE_SEQ_LO");
+    uint64_t bos0 = reg("bos"), done0 = done_seq(), resets0 = reg("resets");
     int p[2];
     char c;
 
-    hostctl("qom-set x-fault-delay-ms 40");     /* 8 jobs keep the device busy for ~320 ms */
+    hostctl("qom-set x-fault-delay-ms 100");    /* 8 jobs keep the device busy for ~800 ms */
     if (pipe(p))
         die("pipe");
     pid_t victim = fork_child();
@@ -866,6 +885,8 @@ static void test_kill_inflight(void)
         die("victim's jobs never reached the ring (inflight %" PRIu64 " after 2 s, want >= %d)", inflight,
             KILL_JOBS / 2);
     }
+    /* Only the victim has submitted so far: every seq up to hw_seq is one of its jobs. */
+    uint64_t victim_last = reg("hw_seq");
     pid_t by = fork_child();
     if (!by)
         kill_bystander(&cs);
@@ -873,12 +894,26 @@ static void test_kill_inflight(void)
     int ws;
     if (waitpid(victim, &ws, 0) < 0 || !WIFSIGNALED(ws))
         die("victim not killed");
+    /*
+     * The victim has exited, and its exit released its file before waitpid returned. Its jobs the device has not
+     * finished are on the ring without their process: the path under test. They must still run to completion on
+     * the device (no reset) and then be freed.
+     */
+    uint64_t done_exit = done_seq();
+    if (done_exit >= victim_last)
+        die("every victim job finished before the victim exited (COMPLETED_SEQ %" PRIu64 ", victim's last seq %"
+            PRIu64 "): the kill found no job on the ring", done_exit, victim_last);
     if (waitpid(by, &ws, 0) < 0 || !WIFEXITED(ws) || WEXITSTATUS(ws))
         die("bystander failed after the kill");
     hostctl("qom-set x-fault-delay-ms 0");
     expect_quiescent("kill_inflight", bos0);
-    printf("kill_inflight: killed with %" PRIu64 " jobs on the ring, bystander ok, device completed %" PRIu64
-           " descriptors, everything freed\n", inflight, reg("DONE_SEQ_LO") - done0);
+    uint64_t done_end = done_seq(), resets = reg("resets") - resets0;
+    if (done_end < victim_last || resets)
+        die("the victim's jobs on the ring did not complete on the device (COMPLETED_SEQ %" PRIu64 ", want >= %"
+            PRIu64 "; resets +%" PRIu64 ")", done_end, victim_last, resets);
+    printf("kill_inflight: killed with %" PRIu64 " jobs on the ring (still there after the victim exited, then "
+           "completed; %" PRIu64 " seen before the kill), bystander ok, device completed %" PRIu64
+           " descriptors, everything freed\n", victim_last - done_exit, inflight, done_end - done0);
 }
 
 /* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */
@@ -1802,7 +1837,7 @@ static const struct test {
     { "hang_after_nohang", 0, test_hang_after_nohang,
       "lost-interrupt no-hang, then a stalled head while another process submits: -EIO within 2 s" },
     { "kill_inflight", 0, test_kill_inflight,
-      "SIGKILL a process with 8 jobs on the ring; others unaffected, all freed" },
+      "SIGKILL a process with 8 jobs on the ring; they outlive it, then complete; others unaffected, all freed" },
     { "stress", 1, test_stress,
       "SECONDS: random submits / kills / fault toggles for SECONDS, then every invariant holds" },
 };
