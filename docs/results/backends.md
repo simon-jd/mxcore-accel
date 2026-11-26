@@ -32,9 +32,12 @@ on RTL (R5 in [runs.md](runs.md)): NaN from an E8M0 NaN scale and from Inf + (-I
 subnormal results; and round-to-minus-zero block results, which sum to +0 because the K-sum starts at +0.0
 ([docs/device.md](../device.md)). Each R5 suite printed
 `gemm_extremes: bit-exact, 24 elements, nan 10 inf 2 subnormal 3 negzero 0 zero_from_negzero 1`.
-C never holds -0: `negzero` is 0 and `zero_from_negzero` is 1. The same classes are also checked on the host:
-`make rtl-test` runs H1's vectors through the RTL (H1's directed set covers each of them), and `make host-test`
-covers `mxdot_ref` and `fp32_add_rne` as above.
+C never holds -0: `negzero` is 0 and `zero_from_negzero` is 1. Because each C element is a K-sum that starts at
++0.0, the guest check cannot see two block-level details: a -0 block result and a +0 one give the same C (+0), and
+every NaN reaches C as the canonical `0x7FC00000`. So a backend that got the sign of a zero block or a NaN's payload
+wrong would still pass `gemm_extremes`. Those details are checked on the host only: `make rtl-test` runs H1's vectors
+through the RTL (H1's directed set covers each class, compared block by block), and `make host-test` covers
+`mxdot_ref` and `fp32_add_rne` as above.
 
 ## Wall time per GEMM
 
@@ -53,19 +56,22 @@ times below are host-dependent; the line under the table gives the range over R0
 Range over the KASAN-kernel runs R0–R5 in [runs.md](runs.md): `small` 0.3–1.8 ms C (R4 and R5 set 0.3, R3 sets 1.8),
 0.4–2.8 ms RTL (R3 sets 0.4, R2 sets 2.8); `max` first run 345–757 ms C (R4 sets 345.0, R3 sets 757.2),
 8,244–10,451 ms RTL (R4 sets 8,244.3, R2 sets 10,451.2; 16–20 extensions, R4 and R5 set 16, R2 sets 20); `max` after
-the stress 338–786 ms C (R0 sets 338.2, R1 sets 786.0), 8,238.9–10,344.8 ms RTL (R5 sets 8,238.9, R2 sets 10,344.8).
-At a few ms, `small` is mostly scheduling noise on a loaded host.
+the stress 338–786 ms C (R0 sets 338.2, R1 sets 786.0; the round-2 report does not say which of R1's three C runs,
+KASAN or KCSAN, gave 786.0, and without it the KASAN maximum is R3's 479.7), 8,238.9–10,344.8 ms RTL (R5 sets 8,238.9,
+R2 sets 10,344.8). Values of other full runs outside these ranges are listed in [runs.md](runs.md), "Values outside
+the R0–R5 ranges". At a few ms, `small` is mostly scheduling noise on a loaded host.
 
 The device's own cost for the small case is tiny: 1 µs + 32 × 2 ns ≈ 1.1 µs of virtual time, and with RTL 32 blocks
 at the host rates below add well under 0.1 ms. The measured 0.3–2.8 ms is the guest software path around it: the
 submit ioctl, `drm_sched` handing the job to `run_job`, the doorbell, the MSI-X interrupt and the driver's IRQ thread,
 and the waiter waking up. For the max case the RTL backend costs about 0.98–1.25 µs per block over R0–R5 (each run's first RTL max in [runs.md](runs.md), divided by 8,388,608 blocks: 0.98 µs is R4's 8,244.3 ms, 1.25 µs is R2's 10,451.2 ms; R5's 8,267.8 ms is inside that). On the host,
-`mxdot_tool --rtl` (`make rtl-test`) costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle)
-and about 1.7–2.7 µs per isolated call (latency 2 plus handshake). R5 sets the low end of the list below, 907 ns streamed and 1,674 ns isolated. Measured values
-(streamed / isolated):
+`mxdot_tool --rtl` (`make rtl-test`) costs 0.91–1.18 µs per block when streamed (one block per Verilated cycle)
+and 1.67–2.59 µs per isolated call (latency 2 plus handshake) over R0–R5; R5 sets both low ends (907 ns streamed and
+1,674 ns isolated) and R1 both high ends. Measured values (streamed / isolated):
 1,012 / 2,183 ns in R0 (`out/rtl-test-fix-wt.log`), 1,180 / 2,591 ns in R1, 955 / 1,766 ns in R2
-(`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 923 / 1,687 ns in R4, 907 / 1,674 ns in R5, 1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not
-a full regression), 920 / 1,706 ns on a less loaded host (`out/rtl-test-3e73790.log`).
+(`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 923 / 1,687 ns in R4, 907 / 1,674 ns in R5. Outside R0–R5:
+1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not a full regression), 920 / 1,706 ns on a less loaded
+host (`out/rtl-test-3e73790.log`, a log that was not kept) and 893 / 1,636 ns in the round-4 acceptance run A4.
 
 Stress throughput (60 s of mixed jobs with fault injection, same fault schedule for both) was 6,951 jobs completed
 with C and 2,434 with RTL in R2; 8 and 9 resets (range over R0–R5: 5,247–8,110 C, set by R1 and R4; 2,434–2,858 RTL, set by R2 and R5; 8–10 resets).

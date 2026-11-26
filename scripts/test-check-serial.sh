@@ -28,7 +28,7 @@ expect splat rcu_expedited 'rcu: INFO: rcu_preempt detected expedited stalls on 
 expect splat soft_lockup 'watchdog: BUG: soft lockup - CPU#1 stuck for 26s! [mxgemm_test:90]'
 expect pass  kcsan_other 'BUG: KCSAN: data-race in n_tty_receive_buf_common / n_tty_write'
 # A KCSAN report is only ours if a driver/DRM frame is in an access's own stack, not in the context an interrupt
-# landed on (below asm_common_interrupt / asm_sysvec_*). The first case is the real report from recheck I-1.
+# landed on (below asm_common_interrupt / asm_sysvec_*). The first case is the real report from round-2 recheck I-1.
 kcsan_report() {   # kcsan_report <frames of the write access, '|'-separated> <frames of the read access>
     local t='[   73.658892] '
     printf '%s==================================================================\n' "$t"
