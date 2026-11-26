@@ -51,5 +51,8 @@ vm c-kasan   kasan
 vm c-kcsan   kcsan
 vm rtl-kasan kasan "$RTL_DEV"
 
+# The last check: the C and the RTL suite each printed their bit-exact lines. PASS only after it.
+for s in c-kasan rtl-kasan; do
+    grep -h "bit-exact" "out/serial-$s.log" || { echo "check-all: FAIL, no bit-exact line in out/serial-$s.log"; exit 1; }
+done
 echo "check-all: PASS"
-grep -h "bit-exact" out/serial-c-kasan.log out/serial-rtl-kasan.log
