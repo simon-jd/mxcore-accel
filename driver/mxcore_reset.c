@@ -131,12 +131,13 @@ static enum mxcore_probe mxcore_probe_progress(struct mxcore_job *job)
  * on the ring and replay them. Only pausing the submit/free work keeps run_job and free_job
  * out; every job keeps its hardware fence callback and finishes through it.
  */
-static void mxcore_reset_and_replay(struct mxcore_dev *mx)
+static void mxcore_reset_and_replay(struct mxcore_dev *mx, struct mxcore_job *bad)
 {
 	struct mxcore_job *guilty;
 	LIST_HEAD(list);
 	u64 guilty_seq = 0;
 	u32 hw_err, replayed;
+	bool bad_done;
 
 	drm_sched_wqueue_stop(&mx->sched);
 
@@ -148,8 +149,16 @@ static void mxcore_reset_and_replay(struct mxcore_dev *mx)
 	mxcore_retire_done(mx);
 	hw_err = xchg(&mx->hw_err, 0);
 
+	/*
+	 * @bad may have finished between the last probe poll and the reset (its completion is
+	 * retired just above). Then nothing is hung and nobody is guilty: the next job may not
+	 * even have started. Replay everything.
+	 */
+	bad_done = !hw_err && dma_fence_is_signaled(bad->hw_fence);
 	spin_lock_irq(&mx->job_lock);
-	guilty = list_first_entry_or_null(&mx->inflight, struct mxcore_job, node);
+	guilty = NULL;
+	if (!bad_done)
+		guilty = list_first_entry_or_null(&mx->inflight, struct mxcore_job, node);
 	if (guilty) {
 		guilty_seq = guilty->hw_fence->seqno;
 		list_move(&guilty->node, &list);
@@ -167,6 +176,9 @@ static void mxcore_reset_and_replay(struct mxcore_dev *mx)
 	if (hw_err)
 		drm_err(&mx->drm, "device error %u on seq %llu: reset, %u jobs replayed\n",
 			hw_err, guilty_seq, replayed);
+	else if (bad_done)
+		drm_warn(&mx->drm, "seq %llu finished during the reset: %u jobs replayed\n",
+			 bad->hw_fence->seqno, replayed);
 	else
 		drm_err(&mx->drm, "seq %llu timed out: reset, %u jobs replayed\n", guilty_seq,
 			replayed);
@@ -199,7 +211,7 @@ enum drm_gpu_sched_stat mxcore_timedout_job(struct drm_sched_job *bad)
 			atomic_inc(&mx->probe_finished);
 			break;
 		case MXCORE_PROBE_HUNG:
-			mxcore_reset_and_replay(mx);
+			mxcore_reset_and_replay(mx, job);
 			break;
 		}
 	}
