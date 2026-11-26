@@ -21,9 +21,19 @@ What each row proves differs by backend. The guest GEMM checks and the qtest `si
 matrix with expected values computed by `mxdot_ref` (the guest cases by `scripts/gen-gemm-case.py` through
 `libmxdot_ref.so`, the qtest in the test itself). With `backend=c` the device computes with that same `mxdot_ref`,
 so those checks test the plumbing (ring, DMA, matrix layout, accumulation order, fault recovery), not the arithmetic.
-The arithmetic of `mxdot_ref` is checked on the host only: against H1's vectors (independent expected values) and
-against a host-double oracle (`make host-test`). With `backend=rtl` the same guest checks compare H1's RTL with
-`mxdot_ref`, which is an independent arithmetic check end to end.
+The arithmetic is checked on the host only: `mxdot_ref` against H1's vectors (independent expected values,
+`scripts/check-ref-vs-h1.sh`) and against a host-double oracle, and `fp32_add_rne` against host float addition
+(`make host-test`).
+
+With `backend=rtl` the same guest checks compare H1's RTL with `mxdot_ref`, but only on what those cases contain.
+Every guest and qtest case draws its scales from 118..137 (`scripts/gen-gemm-case.py`, the qtest's `rand_blocks`), so
+every block result is exact and normal (or +0 when the block cancels), and the sum over K is the device's
+`fp32_add_rne` on both sides. End to end, the RTL run therefore checks H1's element decoding, products, signs and
+scale handling for such blocks, and the glue around the model (handshake, streamed batches, worker thread,
+PROGRESS). It does not check rounding: NaN scales, overflow to Inf, subnormal results and their ties, and signed zero
+never reach the device, and the K-sum is never compared with an independent implementation. Those cases are checked
+on the host: `make rtl-test` runs H1's vectors through the RTL (H1's directed set covers each of these classes), and
+`make host-test` covers `mxdot_ref` and `fp32_add_rne` as above.
 
 ## Wall time per GEMM
 
