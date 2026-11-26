@@ -5,7 +5,7 @@ ran them. This file keeps their result lines in the repository. Each run section
 `scripts/summarize-run.sh <out/check> <out> <check-all summary> <title>` on that run's logs; every number in it can
 be regenerated with `scripts/check-all.sh --clean` (host-dependent wall times vary, see the ranges in README).
 
-R0-R5 all ran on 2026-11-26 UTC (R0-R4 on the evening of 2026-11-25 in the host's UTC-8 local time). All are
+R0-R5 all ran on 2026-11-26 UTC (R0-R4 still on 2026-11-25 in the host's UTC-8 local time). All are
 `scripts/check-all.sh --clean` from a clean detached
 worktree on a shared host: R0, R2, R3, R4 and R5 with `env MXCORE_SOURCES=<main checkout>/third_party`, R1 with sources
 fetched from the network:

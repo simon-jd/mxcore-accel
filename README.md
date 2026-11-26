@@ -23,8 +23,8 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | Shared BO, uapi negatives, extreme GEMM | `shared_bo_offsets` bit-exact, two submits at non-zero offsets; `uapi_negatives` 11 rejected cases and a bit-exact minimum shape; `gemm_extremes` bit-exact on C and RTL (NaN, Inf, subnormal, `negzero 0`, `zero_from_negzero 1`). R5 |
 
 Ranges are observed min–max values, not bounds, over the six full regressions R0–R5 in
-[docs/results/runs.md](docs/results/runs.md) (all on 2026-11-26 UTC; R0–R4 were on the evening of 2026-11-25 in
-the host's UTC−8 local time). Each was `scripts/check-all.sh --clean` in a clean worktree: R0, R2, R3, R4 and R5
+[docs/results/runs.md](docs/results/runs.md) (all on 2026-11-26 UTC; R0–R4 were still on 2026-11-25 in the host's
+UTC−8 local time). Each was `scripts/check-all.sh --clean` in a clean worktree: R0, R2, R3, R4 and R5
 with `env MXCORE_SOURCES=<main checkout>/third_party` and passing, and R1, the round-2 recheck's run at `ebfb339`,
 with sources fetched from the network. R1's C/KCSAN step failed although its guest tests all passed, because the
 KCSAN filter blamed the driver for a core IRQ race (fixed since); the reviewer then ran the RTL suite and a second

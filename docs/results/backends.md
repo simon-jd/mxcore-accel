@@ -43,7 +43,7 @@ through the RTL (H1's directed set covers each class, compared block by block), 
 
 Measured in the guest (KVM, KASAN+lockdep kernel) from the submit ioctl to the wait returning, as printed by
 `mxgemm_test small|max`. The table is one run, R2 in [runs.md](runs.md) (`env MXCORE_SOURCES=<main checkout>/third_party
-scripts/check-all.sh --clean` in a clean worktree at `4533804` on 2026-11-25, logs `out/wt1/serial-c-kasan.log` and
+scripts/check-all.sh --clean` in a clean worktree at `4533804` on 2026-11-25 (local time, UTC-8), logs `out/wt1/serial-c-kasan.log` and
 `out/wt1/serial-rtl-kasan.log`, git-ignored). The host was shared with other work (load average about 35), so all
 times below are host-dependent; the line under the table gives the range over R0–R5.
 
@@ -70,8 +70,8 @@ and 1.67–2.59 µs per isolated call (latency 2 plus handshake) over R0–R5; R
 1,674 ns isolated) and R1 both high ends. Measured values (streamed / isolated):
 1,012 / 2,183 ns in R0 (`out/rtl-test-fix-wt.log`), 1,180 / 2,591 ns in R1, 955 / 1,766 ns in R2
 (`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 923 / 1,687 ns in R4, 907 / 1,674 ns in R5. Outside R0–R5:
-1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not a full regression), 920 / 1,706 ns on a less loaded
-host (`out/rtl-test-3e73790.log`, a log that was not kept) and 893 / 1,636 ns in the round-4 acceptance run A4.
+1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not a full regression, `docs/review/recheck-round1.md`) and
+893 / 1,636 ns in the round-4 acceptance run A4.
 
 Stress throughput (60 s of mixed jobs with fault injection, same fault schedule for both) was 6,951 jobs completed
 with C and 2,434 with RTL in R2; 8 and 9 resets (range over R0–R5: 5,247–8,110 C, set by R1 and R4; 2,434–2,858 RTL, set by R2 and R5; 8–10 resets).

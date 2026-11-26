@@ -1,8 +1,9 @@
 # Fault handling results (Task 7)
 
-Linux 7.3.6 guest, QEMU 10.2.4 with the `mxcore-accel` device, run on 2026-11-25. The guest test sets device fault
-hooks (`x-fault-stall`, `x-fault-drop-irq`, `x-fault-delay-ms`, and since the fix run `x-fault-error`) through
-`tests/guest/hostctl`, which forwards to `scripts/qmp.py serve` on the host over the second serial port. The job timeout is `job_timeout_ms=500` (the default).
+Linux 7.3.6 guest, QEMU 10.2.4 with the `mxcore-accel` device, run on 2026-11-25 (local time, UTC-8; dates below
+are local unless they say UTC). The guest test sets device fault hooks (`x-fault-stall`, `x-fault-drop-irq`,
+`x-fault-delay-ms`, and since the fix run `x-fault-error`) through `tests/guest/hostctl`, which forwards to
+`scripts/qmp.py serve` on the host over the second serial port. The job timeout is `job_timeout_ms=500` (the default).
 
 ## How recovery works
 
@@ -61,9 +62,9 @@ hung-task pattern cannot fire there; a hang shows up as a test's own timeout or 
 | `test_stress_mixed` (60 s) | 6951 ok, 8 `-ETIMEDOUT`, 0 `-EIO`, 1133 abandoned; 45 kills, 21 stalls (5 of them >= 1000 ms), 36 IRQ-drop windows; 8 resets, 38 lost IRQs recovered; kmemleak clean | 6250 ok, 7 `-ETIMEDOUT`, 1032 abandoned; 21 stalls (5 >= 1000 ms); 8 resets, 38 lost IRQs | 2434 ok, 8 `-ETIMEDOUT`, 448 abandoned; 21 stalls (5 >= 1000 ms); 9 resets, 32 lost IRQs |
 | the 7 phase-1 tests | pass | pass | pass |
 
-That table is one run. Over the six full regressions R0-R5 in [runs.md](runs.md) (all on 2026-11-26 UTC, R0-R4 on
-the evening of 2026-11-25 in the host's local time; R1 is the round-2 recheck's run) the values ranged: `test_lost_irq` 500-509 ms (R5 sets 500, R3 sets
-509); guilty job 720-763 ms (R5 sets 720, R2 sets 763); replayed job's time 4-26 ms longer than the guilty job's
+That table is one run. Over the six full regressions R0-R5 in [runs.md](runs.md) (all on 2026-11-26 UTC, R0-R4 still
+on 2026-11-25 in the host's local time; R1 is the round-2 recheck's run) the values ranged: `test_lost_irq`
+500-509 ms (R5 sets 500, R3 sets 509); guilty job 720-763 ms (R5 sets 720, R2 sets 763); replayed job's time 4-26 ms longer than the guilty job's
 (R0 sets 4, R2 sets 26); `test_stall_inflight` 690-734 ms (R0 sets 690, R1 sets 734); stress 8-10 resets and 32-39
 lost IRQs per run (R2 sets 32 lost IRQs, R0 and R4 set 39; 10 resets in R1 and R4). R4's guilty jobs were `-EIO` at
 723, 726 and 729 ms. R5's were `-EIO` at 720, 724 and 722 ms. These are observed ranges, not bounds; the tests' own
@@ -79,8 +80,9 @@ Those recovery times still hold while another process keeps submitting. In R5, `
 job with `-EIO` at 722 ms (C/KASAN), 728 ms (C/KCSAN) and 722 ms (RTL), with 15 jobs pushed in the meantime, inside
 the test's 2000 ms limit (measured from the guilty job's submit). `error_under_load` holds the guilty job with
 `x-fault-stall`, arms `x-fault-error` and releases the stall; the guilty job failed with `-EIO` 9 ms, 4 ms and 12 ms
-after the release, and `error_resets` rose by 1, inside the test's 500 ms limit. `hang_after_nohang` (a lost-interrupt no-hang, then a stall, while submits
-continued) failed it at 534 ms, 535 ms and 660 ms with 5 jobs pushed.
+after the release, and `error_resets` rose by 1, inside the test's 500 ms limit. `hang_after_nohang` (a
+lost-interrupt no-hang, then a stall, while submits continued) failed it at 534 ms, 535 ms and 660 ms with 5 jobs
+pushed.
 
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. Each
 `test_reset_while_waiting` time is one waiter process's own submit-to-done time; the two waiters submit at slightly
