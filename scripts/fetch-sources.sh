@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Fetch pinned upstream sources into third_party/ (git-ignored). Idempotent.
+# Fetch pinned upstream sources (scripts/pins.sh) into third_party/ (git-ignored). Idempotent.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/pins.sh   # QEMU_TAG QEMU_COMMIT LINUX_VER LINUX_SHA256
 
-QEMU_TAG=v10.2.4
-QEMU_COMMIT=3e0bcba1ca7d6607ca49a988d165f052a3a53323
 QEMU_URL=https://gitlab.com/qemu-project/qemu.git
-LINUX_VER=7.3.6
-LINUX_SHA256=8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723
 LINUX_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x
 
 mkdir -p third_party
@@ -15,7 +12,7 @@ cd third_party
 
 # MXCORE_SOURCES=<dir>: take the sources from another checkout's third_party/ instead of the network. QEMU is cloned
 # from that git repository at the pinned tag; the Linux tarball is copied from there and extracted here. Both are
-# checked against the hashes pinned above, as on the network path, so a cache cannot change what gets built.
+# checked against the hashes pinned in scripts/pins.sh, as on the network path, so a cache cannot change what gets built.
 SRC_CACHE="${MXCORE_SOURCES:+$(realpath "$MXCORE_SOURCES")}"
 if [ ! -d qemu/.git ]; then
     if [ -n "$SRC_CACHE" ]; then

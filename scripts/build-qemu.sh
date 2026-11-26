@@ -9,7 +9,7 @@ if [ $# -gt 1 ] || { [ $# = 1 ] && [ "$1" != --no-apply ]; }; then
 fi
 if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/build-qemu.sh "$@"; fi
 
-TAG=v10.2.4
+. scripts/pins.sh
 PROJ="$PWD"
 SRC="$PROJ/third_party/qemu"
 OUT="$PROJ/build/qemu"
@@ -20,13 +20,13 @@ if [ "${1:-}" != --no-apply ]; then
         echo "third_party/qemu has uncommitted changes; commit them on mxcore-dev first" >&2
         exit 1
     fi
-    "${GIT[@]}" checkout -q -f -B mxcore-build "$TAG"
+    "${GIT[@]}" checkout -q -f -B mxcore-build "$QEMU_TAG"
     shopt -s nullglob
     patches=("$PROJ"/patches/qemu/*.patch)
     if [ ${#patches[@]} -gt 0 ]; then
         "${GIT[@]}" am -q "${patches[@]}"
     fi
-    echo "applied ${#patches[@]} patch(es) on $TAG"
+    echo "applied ${#patches[@]} patch(es) on $QEMU_TAG"
 fi
 # The device carries a copy of the C reference; it must match qemu-device/.
 for f in mxdot_ref.c mxdot_ref.h; do

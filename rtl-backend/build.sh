@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Build the RTL backend: H1's rtl/mx_dot.sv (ARCH=1) at the commit pinned in docs/versions.md, compiled by Verilator,
+# Build the RTL backend: H1's rtl/mx_dot.sv (ARCH=1) at the commit pinned in scripts/pins.sh, compiled by Verilator,
 # plus mxdot_rtl.cpp, into build/rtl-backend/libmxdot_rtl.so (C ABI, see mxdot_rtl.h).
 # H1's repository is only read (git show of the pinned commit), never its working tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh rtl-backend/build.sh "$@"; fi
 
+. scripts/pins.sh
 H1="$(scripts/h1-path.sh)"
-COMMIT="$(grep -m1 '^| H1 RTL |' docs/versions.md | grep -o '[0-9a-f]\{40\}')"
-[ -n "$COMMIT" ] || { echo "rtl-backend: no H1 RTL commit in docs/versions.md" >&2; exit 1; }
+COMMIT="$H1_COMMIT"
 OUT=build/rtl-backend
 mkdir -p "$OUT/src"
 git -C "$H1" show "$COMMIT:rtl/mx_dot.sv" > "$OUT/src/mx_dot.sv.new"

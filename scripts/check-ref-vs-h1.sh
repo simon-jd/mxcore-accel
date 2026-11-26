@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every line of H1's vector files, at the H1 commit pinned in docs/versions.md, through mxdot_ref;
+# Run every line of H1's vector files, at the H1 commit pinned in scripts/pins.sh, through mxdot_ref;
 # require exact equality. H1's repository is read through git only (scripts/h1-vectors.sh).
 # Runs in the devbox like every other step (devbox/run.sh mounts H1 read-only).
 set -euo pipefail
