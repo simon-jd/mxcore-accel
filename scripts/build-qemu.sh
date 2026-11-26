@@ -20,6 +20,12 @@ if [ "${1:-}" != --no-apply ]; then
         echo "third_party/qemu has uncommitted changes; commit them on mxcore-dev first" >&2
         exit 1
     fi
+    # A git am that failed in an earlier run (a patch that did not apply) leaves its session behind, and every later
+    # git am refuses to start while it is there. Drop it; the branch is rebuilt from the tag below anyway.
+    if [ -d "$("${GIT[@]}" rev-parse --absolute-git-dir)/rebase-apply" ]; then
+        echo "dropping the git am session a failed earlier run left in third_party/qemu"
+        "${GIT[@]}" am --abort
+    fi
     "${GIT[@]}" checkout -q -f -B mxcore-build "$QEMU_TAG"
     shopt -s nullglob
     patches=("$PROJ"/patches/qemu/*.patch)
