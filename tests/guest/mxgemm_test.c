@@ -775,7 +775,17 @@ static void test_kill_inflight(void)
         kill_victim(&cs, p[1]);
     if (read(p[0], &c, 1) != 1)
         die("victim did not get its jobs queued");
+    /* Queued is not enough: the kill must find the victim's jobs on the ring (the scheduler pushes them later). */
     uint64_t inflight = reg("inflight");
+    for (int i = 0; i < 200 && inflight < KILL_JOBS / 2; i++) {
+        usleep(10000);
+        inflight = reg("inflight");
+    }
+    if (inflight < KILL_JOBS / 2) {
+        kill(victim, SIGKILL);
+        die("victim's jobs never reached the ring (inflight %" PRIu64 " after 2 s, want >= %d)", inflight,
+            KILL_JOBS / 2);
+    }
     pid_t by = fork_child();
     if (!by)
         kill_bystander(&cs);
