@@ -4,7 +4,8 @@
  *
  * Usage: mxgemm_test TEST [ARG]. The tests, their arguments and what each one checks are listed once, in the
  * tests[] table at the end of this file; mxgemm_test without arguments prints that table. The wrappers
- * tests/guest/test_*.sh run one test each.
+ * tests/guest/test_*.sh run one test each; scripts/test-guest-list.sh checks that the wrappers, tests/guest/list
+ * and the table agree.
  *
  * A test prints its results on stdout as lines "<test>: ..." (scripts/summarize-run.sh collects them for
  * docs/results/runs.md) and exits 0. A failure prints "<test>: FAIL: ..." on stderr and exits 1.
