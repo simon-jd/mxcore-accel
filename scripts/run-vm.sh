@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boot the test guest under KVM and judge the run from the serial log.
 # Usage: scripts/run-vm.sh [--kernel kasan|kcsan] [--tests a,b] [--append "..."] [--qemu-args ARGS...]
-# Exit 0 only if out/serial.log has "MXCORE-TEST: PASS" and no kernel splat (the verdict is scripts/judge-run.sh).
+# Exit 0 only if out/serial.log has "MXCORE-TEST: PASS", an "ok" line for every test asked for, no kernel splat, and
+# QEMU exited 0 (the verdict is scripts/judge-run.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # MXCORE_DEVICE overrides the accelerator -device string (default mxcore-accel,id=mx).
