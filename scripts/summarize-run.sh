@@ -4,12 +4,13 @@
 # Usage: scripts/summarize-run.sh <step log dir (out/check)> <serial log dir (out)> <summary log (check-all stdout)> <title>
 # Each out/check block is labeled with the log it came from. Per-case qtest lines keep their case
 # names (ok N /path). Per-case FAIL lines are kept too: unnumbered "not ok /path - ...", "Bail out!",
-# and ": FAIL". The summary still keeps the overall check-all: line.
+# ": FAIL", and a line that starts with "FAIL " or "FAIL:". Also kept: "test-" and "check-" verdicts
+# (the name may contain digits) and "skip <name>:". The summary still keeps the overall check-all: line.
 set -euo pipefail
 CHECK="$1"; OUT="$2"; SUMMARY="$3"; TITLE="$4"
 # Result lines from one step log. "ok N" is a qtest case (the rest of the line is its name).
 # "not ok" is a per-case failure with or without a number. Host-test noise ("ok   clean") does not match.
-RESULT_RE='^(PASS: |checked |rtl: |test-[a-z-]+: |ok [0-9]|not ok |Bail out!)|: FAIL($|[[:space:]:])'
+RESULT_RE='^(PASS: |FAIL[: ]|checked |rtl: |(test|check)-[a-z0-9-]+: |skip [a-z0-9-]+: |ok [0-9]|not ok |Bail out!)|: FAIL($|[[:space:]:])'
 
 echo "## $TITLE"
 echo
