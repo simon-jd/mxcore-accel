@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mxcore-dev <dev@localhost>
+Date: Wed, 25 Nov 2026 19:37:59 -0800
+Subject: [PATCH] mxcore-accel: check RING_HEAD and the end of the ring
+
+mx_ring_ok checked RING_SIZE, the base alignment and TAIL, but not HEAD.
+After RING_SIZE was shrunk without CTRL.RESET, HEAD could be past the
+new end and the device fetched (and ran) a descriptor outside the ring.
+A ring whose end wraps past 2^64 was not rejected either; its fetch
+failed later as a DMA fault. Both are now ring misconfigurations
+(error 4), checked before any descriptor is fetched.
+---
+ hw/misc/mxcore_accel.c |   10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/mxcore_accel.c b/hw/misc/mxcore_accel.c
+index 042492d..d261433 100644
+--- a/hw/misc/mxcore_accel.c
++++ b/hw/misc/mxcore_accel.c
+@@ -155,10 +155,18 @@ static void mx_set_error(MxcoreState *s, uint32_t code)
+     mx_raise(s, IRQ_ERROR);
+ }
+ 
++/*
++ * HEAD can be past the end after RING_SIZE was shrunk without CTRL.RESET; the ring must also
++ * not wrap past 2^64, so every slot fetched lies inside it.
++ */
+ static bool mx_ring_ok(MxcoreState *s)
+ {
++    uint64_t end;
++
+     return s->ring_size >= MX_MIN_RING && s->ring_size <= MX_MAX_RING &&
+-           is_power_of_2(s->ring_size) && (s->ring_base & 63) == 0 && s->tail < s->ring_size;
++           is_power_of_2(s->ring_size) && (s->ring_base & 63) == 0 &&
++           s->tail < s->ring_size && s->head < s->ring_size &&
++           !uadd64_overflow(s->ring_base, (uint64_t)s->ring_size * DESC_SIZE, &end);
+ }
+ 
+ static bool mx_dma_read(MxcoreState *s, uint64_t addr, void *buf, uint64_t len)

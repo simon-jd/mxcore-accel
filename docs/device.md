@@ -72,7 +72,9 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
   starts the descriptor at HEAD only when all of these hold: ENABLE is set, the device is not halted on an error,
   nothing is in flight, the stall hook is off, and HEAD ≠ TAIL. One descriptor is in flight at a time.
 - **Start.** The device first checks the ring: RING_SIZE must be a power of two in 2..256, RING_BASE must be
-  64-byte aligned, and TAIL must be less than RING_SIZE. If any check fails, it reports error 4. It then
+  64-byte aligned, RING_BASE + RING_SIZE·64 must not wrap past 2^64, and both TAIL and HEAD must be less than
+  RING_SIZE. HEAD can be past the end when RING_SIZE was shrunk without CTRL.RESET. If any check fails, it reports
+  error 4, so the device never fetches a descriptor from outside the ring. It then
   DMA-reads the descriptor and checks M/N/K (error 1). Next it DMA-reads all of A and B; any failed read or
   address overflow, including one in the C range, gives error 2. Finally it computes C into a host buffer with
   the backend. C is not written yet.
