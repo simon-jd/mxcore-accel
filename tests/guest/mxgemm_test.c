@@ -773,7 +773,7 @@ static void test_kill_inflight(void)
 /* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */
 #define ST_WORKERS 4
 #define ST_CASES 5
-#define ST_LONG_STALL_US 800000  /* > job_timeout_ms (500) + MXCORE_PROGRESS_PROBE_MS (200) + slack */
+#define ST_LONG_STALL_US 1000000 /* job_timeout_ms (500) + MXCORE_PROGRESS_PROBE_MS (200) + 300 ms host slack */
 static const char *st_case_names[ST_CASES] = { "small", "mp0", "mp1", "mp2", "mp3" };
 static struct mxcase st_cases[ST_CASES];
 
