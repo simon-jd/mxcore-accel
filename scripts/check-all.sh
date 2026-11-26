@@ -54,8 +54,16 @@ vm c-kasan   kasan
 vm c-kcsan   kcsan
 vm rtl-kasan kasan "$RTL_DEV"
 
-# The last check: the C and the RTL suite each printed their bit-exact lines. PASS only after it.
+# The last check: the C and the RTL suite each printed their bit-exact lines, and ran on the backend they are named
+# after (mxgemm_test prints the BACKEND register on its small/max lines). PASS only after it.
 for s in c-kasan rtl-kasan; do
     grep -h "bit-exact" "out/serial-$s.log" || { echo "check-all: FAIL, no bit-exact line in out/serial-$s.log"; exit 1; }
+    seen="$({ grep -a "bit-exact" "out/serial-$s.log" | grep -o 'backend [a-z]*' || true; } | sort -u | tr '\n' ' ')"
+    if [ "$seen" != "backend ${s%%-*} " ]; then
+        echo "check-all: FAIL, out/serial-$s.log ran on '${seen:-no backend}', want backend ${s%%-*}"; exit 1
+    fi
 done
+# The RTL qtests ran on the RTL backend too: the qtest log shows each QEMU command line.
+grep -q -- '-device mxcore-accel[^ ]*,backend=rtl' "$LOG/qtest-rtl.log" ||
+    { echo "check-all: FAIL, $LOG/qtest-rtl.log has no QEMU started with backend=rtl"; exit 1; }
 echo "check-all: PASS"
