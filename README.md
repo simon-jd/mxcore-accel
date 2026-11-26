@@ -20,9 +20,10 @@ reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest pr
 | 60 s stress (kills, stalls of 0.1–1.3 s, dropped IRQs, delay changes) | 5,247–7,938 jobs ok with C, 2,434–2,704 with RTL; 8–10 resets and 32–39 lost IRQs recovered per run, all checks bit-exact |
 | Hang recovery | guilty job `-ETIMEDOUT` at 723–763 ms (500 ms timeout + 200 ms progress probe + scheduling), innocent queued job replayed and correct 4–26 ms later; a job that stalls mid-flight is reset 690–734 ms after it stopped; a healthy job that makes no progress for 100 ms at its timeout finishes, not reset |
 
-Ranges are min–max over every full regression on 2026-11-25 (R0–R3 in [docs/results/runs.md](docs/results/runs.md),
-each `env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean` in a clean worktree, plus the
-recheck's run at `ebfb339`), not bounds. The logs (`out/`) are git-ignored and stay on the machine that ran them;
+Ranges are observed min–max values, not bounds, over the four full regressions of 2026-11-25 (R0–R3 in
+[docs/results/runs.md](docs/results/runs.md)). Each was `scripts/check-all.sh --clean` in a clean worktree: R0, R2 and
+R3 with `env MXCORE_SOURCES=<main checkout>/third_party`, and R1, the round-2 recheck's run at `ebfb339`, with sources
+fetched from the network. The logs (`out/`) are git-ignored and stay on the machine that ran them;
 `docs/results/runs.md` keeps their result lines. The host was shared with other work (load average 14–39 across
 those runs), so wall times vary from run to run and are slower than on an idle host. The pass/fail results do not
 depend on it.

@@ -58,9 +58,9 @@ in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the 
 | `test_stress_mixed` (60 s) | 6951 ok, 8 `-ETIMEDOUT`, 0 `-EIO`, 1133 abandoned; 45 kills, 21 stalls (5 of them >= 1000 ms), 36 IRQ-drop windows; 8 resets, 38 lost IRQs recovered; kmemleak clean | 6250 ok, 7 `-ETIMEDOUT`, 1032 abandoned; 21 stalls (5 >= 1000 ms); 8 resets, 38 lost IRQs | 2434 ok, 8 `-ETIMEDOUT`, 448 abandoned; 21 stalls (5 >= 1000 ms); 9 resets, 32 lost IRQs |
 | the 7 phase-1 tests | pass | pass | pass |
 
-That table is one run. Over all full regressions of 2026-11-25 (R0-R3 in runs.md, and the recheck's run R1) the
-values ranged: `test_lost_irq` 501-509 ms; guilty job 723-763 ms, replayed job 4-26 ms after it; `test_stall_inflight`
-690-734 ms; stress 8-10 resets and 32-39 lost IRQs per run. These are observed ranges, not bounds; the tests' own
+That table is one run. Over the four full regressions of 2026-11-25 (R0-R3 in runs.md; R1 is the round-2 recheck's
+run) the values ranged: `test_lost_irq` 501-509 ms; guilty job 723-763 ms, replayed job 4-26 ms after it;
+`test_stall_inflight` 690-734 ms; stress 8-10 resets and 32-39 lost IRQs per run. These are observed ranges, not bounds; the tests' own
 limits are 950 ms for `test_stall_inflight` and the stress assertions described below.
 
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. The host was shared

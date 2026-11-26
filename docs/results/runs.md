@@ -5,8 +5,8 @@ ran them. This file keeps their result lines in the repository. Each run section
 `scripts/summarize-run.sh <out/check> <out> <check-all summary> <title>` on that run's logs; every number in it can
 be regenerated with `scripts/check-all.sh --clean` (host-dependent wall times vary, see the ranges in README).
 
-Runs on 2026-11-25, all from a clean detached worktree with
-`env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean`, on a shared host:
+Runs on 2026-11-25, all `scripts/check-all.sh --clean` from a clean detached worktree on a shared host: R0, R2 and R3
+with `env MXCORE_SOURCES=<main checkout>/third_party`, R1 with sources fetched from the network:
 
 | Run | Commit | Load average | Where the lines are |
 |---|---|---|---|
@@ -15,7 +15,7 @@ Runs on 2026-11-25, all from a clean detached worktree with
 | R2, round-2 fixes, data run | `4533804` | ~35 | below |
 | R3, round-2 fixes, final | `bf715ae` | 29-39 | below (its C/KCSAN run had the core-IRQ KCSAN report of round-2 recheck I-1 again, with the idle task interrupted; classified `other`) |
 
-Ranges quoted in README and `docs/results/` are min-max over R0-R3 (R1's values as the recheck reported them).
+Ranges quoted in README and `docs/results/` are min-max over R0-R3 (R1's values as the round-2 recheck reported them).
 
 ## Single-test evidence logs
 
