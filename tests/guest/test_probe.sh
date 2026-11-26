@@ -33,11 +33,6 @@ insmod /lib/modules/mxcore_accel.ko || fail "re-insmod"
 [ -c /dev/accel/accel0 ] || fail "/dev/accel/accel0 missing after reload"
 rmmod mxcore_accel || fail "second rmmod"
 
-if [ -w /sys/kernel/debug/kmemleak ]; then
-    echo scan > /sys/kernel/debug/kmemleak
-    if grep -q mxcore /sys/kernel/debug/kmemleak; then
-        grep -B2 -A12 mxcore /sys/kernel/debug/kmemleak | head -40
-        fail "kmemleak reports an mxcore leak"
-    fi
-fi
+. /tests/kmemleak.sh
+check_kmemleak probe
 echo "test_probe: ok"
