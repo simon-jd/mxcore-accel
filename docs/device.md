@@ -2,7 +2,9 @@
 
 The source is `patches/qemu/` (applied to QEMU v10.2.4 by `scripts/build-qemu.sh`). The files are
 `hw/misc/mxcore_accel.c`, `hw/misc/mxcore_accel_backend.h` and `hw/misc/mxdot_ref.{c,h}` (copied from
-`qemu-device/`), plus `tests/qtest/mxcore-accel-test.c`. Kconfig `MXCORE_ACCEL` defaults to y when `PCI_DEVICES` is set.
+`qemu-device/`), plus `tests/qtest/mxcore-accel-test.c`. The register map, descriptor size and limits are in
+`include/hw/misc/mxcore_accel_regs.h`, which both the device and the qtest include. Kconfig `MXCORE_ACCEL` defaults to
+y when `PCI_DEVICES` is set.
 
 ```
 -device mxcore-accel[,backend=c|rtl][,rtl-lib=PATH]

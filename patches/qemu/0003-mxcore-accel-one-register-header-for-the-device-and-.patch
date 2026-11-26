@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mxcore-dev <dev@localhost>
+Date: Wed, 25 Nov 2026 19:27:36 -0800
+Subject: [PATCH] mxcore-accel: one register header for the device and the qtest
+
+The register offsets, the CTRL/STATUS/IRQ bits, the ERROR_CODE values,
+the descriptor and block slot sizes and the GEMM and ring limits were
+written out twice: as an enum and defines in the device and as defines
+in the qtest. Move them to include/hw/misc/mxcore_accel_regs.h and
+include it from both. The offsets take the qtest's MX_ names; the other
+names are the device's (the qtest's ST_BUSY/ST_ERROR become
+STATUS_BUSY/STATUS_ERROR). No value changes.
+---
+ hw/misc/mxcore_accel.c              |   96 +++++++++--------------------------
+ include/hw/misc/mxcore_accel_regs.h |   62 +++++++++++++++++++++++
+ tests/qtest/mxcore-accel-test.c     |   37 +++----------
+ 3 files changed, 95 insertions(+), 100 deletions(-)
+ create mode 100644 include/hw/misc/mxcore_accel_regs.h
+
+diff --git a/hw/misc/mxcore_accel.c b/hw/misc/mxcore_accel.c
+index 842cb6f..a7ea73d 100644
+--- a/hw/misc/mxcore_accel.c
++++ b/hw/misc/mxcore_accel.c
+@@ -30,57 +30,13 @@
+ #include "hw/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "qom/object.h"
++#include "hw/misc/mxcore_accel_regs.h"
+ #include "mxcore_accel_backend.h"
+ #include "mxdot_ref.h"
+ 
+ #define TYPE_MXCORE_ACCEL "mxcore-accel"
+ OBJECT_DECLARE_SIMPLE_TYPE(MxcoreState, MXCORE_ACCEL)
+ 
+-#define MX_VENDOR_ID        0x1234
+-#define MX_DEVICE_ID        0x11f7
+-#define MX_ID_VALUE         0x4D584331u     /* "MXC1" */
+-#define MX_VERSION_VALUE    0x00010000u
+-
+-enum {
+-    R_ID              = 0x000,
+-    R_VERSION         = 0x004,
+-    R_CTRL            = 0x008,
+-    R_STATUS          = 0x00C,
+-    R_IRQ_STATUS      = 0x010,
+-    R_IRQ_MASK        = 0x014,
+-    R_RING_BASE_LO    = 0x018,
+-    R_RING_BASE_HI    = 0x01C,
+-    R_RING_SIZE       = 0x020,
+-    R_RING_TAIL       = 0x024,
+-    R_RING_HEAD       = 0x028,
+-    R_DONE_SEQ_LO     = 0x02C,
+-    R_DONE_SEQ_HI     = 0x030,
+-    R_ERROR_CODE      = 0x034,
+-    R_BACKEND         = 0x038,
+-    R_PROGRESS        = 0x03C,
+-};
+-
+-#define CTRL_ENABLE     BIT(0)
+-#define CTRL_RESET      BIT(1)
+-#define STATUS_BUSY     BIT(0)
+-#define STATUS_ERROR    BIT(1)
+-#define IRQ_DONE        BIT(0)
+-#define IRQ_ERROR       BIT(1)
+-#define IRQ_ALL         (IRQ_DONE | IRQ_ERROR)
+-
+-enum {
+-    ERR_NONE = 0,
+-    ERR_BAD_SIZE = 1,
+-    ERR_DMA = 2,
+-    ERR_RING = 4,
+-    ERR_BACKEND = 5,
+-};
+-
+-#define DESC_SIZE       64
+-#define BLOCK_SLOT      32
+-#define MX_MAX_MN       256
+-#define MX_MIN_K        32
+-#define MX_MAX_K        4096
+ #define MX_NS_PER_BLOCK 2           /* modelled cost per block dot product */
+ #define MX_NS_FIXED     1000        /* modelled fixed cost per descriptor */
+ 
+@@ -199,8 +155,8 @@ static void mx_set_error(MxcoreState *s, uint32_t code)
+ 
+ static bool mx_ring_ok(MxcoreState *s)
+ {
+-    return s->ring_size >= 2 && s->ring_size <= 256 && is_power_of_2(s->ring_size) &&
+-           (s->ring_base & 63) == 0 && s->tail < s->ring_size;
++    return s->ring_size >= MX_MIN_RING && s->ring_size <= MX_MAX_RING &&
++           is_power_of_2(s->ring_size) && (s->ring_base & 63) == 0 && s->tail < s->ring_size;
+ }
+ 
+ static bool mx_dma_read(MxcoreState *s, uint64_t addr, void *buf, uint64_t len)
+@@ -434,22 +390,22 @@ static uint64_t mx_read(void *opaque, hwaddr addr, unsigned size)
+     MxcoreState *s = opaque;
+ 
+     switch (addr) {
+-    case R_ID:            return MX_ID_VALUE;
+-    case R_VERSION:       return MX_VERSION_VALUE;
+-    case R_CTRL:          return s->ctrl;
+-    case R_STATUS:        return mx_status(s);
+-    case R_IRQ_STATUS:    return s->irq_status;
+-    case R_IRQ_MASK:      return s->irq_mask;
+-    case R_RING_BASE_LO:  return (uint32_t)s->ring_base;
+-    case R_RING_BASE_HI:  return (uint32_t)(s->ring_base >> 32);
+-    case R_RING_SIZE:     return s->ring_size;
+-    case R_RING_TAIL:     return s->tail;
+-    case R_RING_HEAD:     return s->head;
+-    case R_DONE_SEQ_LO:   return (uint32_t)s->completed_seq;
+-    case R_DONE_SEQ_HI:   return (uint32_t)(s->completed_seq >> 32);
+-    case R_ERROR_CODE:    return s->error_code;
+-    case R_BACKEND:       return s->backend_id;
+-    case R_PROGRESS:      return qatomic_read(&s->progress);
++    case MX_ID:           return MX_ID_VALUE;
++    case MX_VERSION:      return MX_VERSION_VALUE;
++    case MX_CTRL:         return s->ctrl;
++    case MX_STATUS:       return mx_status(s);
++    case MX_IRQ_STATUS:   return s->irq_status;
++    case MX_IRQ_MASK:     return s->irq_mask;
++    case MX_RING_BASE_LO: return (uint32_t)s->ring_base;
++    case MX_RING_BASE_HI: return (uint32_t)(s->ring_base >> 32);
++    case MX_RING_SIZE:    return s->ring_size;
++    case MX_RING_TAIL:    return s->tail;
++    case MX_RING_HEAD:    return s->head;
++    case MX_DONE_SEQ_LO:  return (uint32_t)s->completed_seq;
++    case MX_DONE_SEQ_HI:  return (uint32_t)(s->completed_seq >> 32);
++    case MX_ERROR_CODE:   return s->error_code;
++    case MX_BACKEND:      return s->backend_id;
++    case MX_PROGRESS:     return qatomic_read(&s->progress);
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "mxcore-accel: read of unknown register 0x%" HWADDR_PRIx "\n", addr);
+         return 0;
+@@ -462,31 +418,31 @@ static void mx_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+     uint32_t v = val;
+ 
+     switch (addr) {
+-    case R_CTRL:
++    case MX_CTRL:
+         if (v & CTRL_RESET) {
+             mx_soft_reset(s);
+         }
+         s->ctrl = v & CTRL_ENABLE;
+         break;
+-    case R_IRQ_STATUS:
++    case MX_IRQ_STATUS:
+         s->irq_status &= ~(v & IRQ_ALL);
+         return;
+-    case R_IRQ_MASK:
++    case MX_IRQ_MASK:
+         s->irq_mask = v & IRQ_ALL;
+         if ((s->irq_status & s->irq_mask) && msix_enabled(&s->pdev)) {
+             msix_notify(&s->pdev, 0);
+         }
+         return;
+-    case R_RING_BASE_LO:
++    case MX_RING_BASE_LO:
+         s->ring_base = deposit64(s->ring_base, 0, 32, v);
+         return;
+-    case R_RING_BASE_HI:
++    case MX_RING_BASE_HI:
+         s->ring_base = deposit64(s->ring_base, 32, 32, v);
+         return;
+-    case R_RING_SIZE:
++    case MX_RING_SIZE:
+         s->ring_size = v;
+         return;
+-    case R_RING_TAIL:
++    case MX_RING_TAIL:
+         s->tail = v;
+         break;
+     default:
+diff --git a/include/hw/misc/mxcore_accel_regs.h b/include/hw/misc/mxcore_accel_regs.h
+new file mode 100644
+index 0000000..1e190c8
+--- /dev/null
++++ b/include/hw/misc/mxcore_accel_regs.h
+@@ -0,0 +1,62 @@
++/*
++ * mxcore-accel: register map, descriptor format and limits (BAR0, 4 KiB, little endian).
++ * Shared by the device model (hw/misc/mxcore_accel.c) and its qtest.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_MISC_MXCORE_ACCEL_REGS_H
++#define HW_MISC_MXCORE_ACCEL_REGS_H
++
++#include "qemu/bitops.h"
++
++#define MX_VENDOR_ID        0x1234
++#define MX_DEVICE_ID        0x11f7
++#define MX_ID_VALUE         0x4D584331u     /* "MXC1" */
++#define MX_VERSION_VALUE    0x00010000u
++
++/* BAR0 register offsets; every register is 32 bits wide */
++#define MX_ID               0x000
++#define MX_VERSION          0x004
++#define MX_CTRL             0x008
++#define MX_STATUS           0x00C
++#define MX_IRQ_STATUS       0x010
++#define MX_IRQ_MASK         0x014
++#define MX_RING_BASE_LO     0x018
++#define MX_RING_BASE_HI     0x01C
++#define MX_RING_SIZE        0x020
++#define MX_RING_TAIL        0x024
++#define MX_RING_HEAD        0x028
++#define MX_DONE_SEQ_LO      0x02C
++#define MX_DONE_SEQ_HI      0x030
++#define MX_ERROR_CODE       0x034
++#define MX_BACKEND          0x038
++#define MX_PROGRESS         0x03C
++
++#define CTRL_ENABLE         BIT(0)
++#define CTRL_RESET          BIT(1)
++#define STATUS_BUSY         BIT(0)
++#define STATUS_ERROR        BIT(1)
++#define IRQ_DONE            BIT(0)
++#define IRQ_ERROR           BIT(1)
++#define IRQ_ALL             (IRQ_DONE | IRQ_ERROR)
++
++/* ERROR_CODE values (3 is reserved) */
++#define ERR_NONE            0
++#define ERR_BAD_SIZE        1
++#define ERR_DMA             2
++#define ERR_RING            4
++#define ERR_BACKEND         5
++
++/*
++ * Descriptor: u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k, u32 flags, u64 seq,
++ * u8 rsvd[16]. A and B are arrays of 32-byte block slots (16 element bytes, scale at byte 16).
++ */
++#define DESC_SIZE           64
++#define BLOCK_SLOT          32
++#define MX_MAX_MN           256
++#define MX_MIN_K            32
++#define MX_MAX_K            4096
++#define MX_MIN_RING         2               /* RING_SIZE: a power of two in 2..256 */
++#define MX_MAX_RING         256
++
++#endif
+diff --git a/tests/qtest/mxcore-accel-test.c b/tests/qtest/mxcore-accel-test.c
+index a026f53..4611e1e 100644
+--- a/tests/qtest/mxcore-accel-test.c
++++ b/tests/qtest/mxcore-accel-test.c
+@@ -9,32 +9,9 @@
+ #include "libqos/pci.h"
+ #include "libqos/pci-pc.h"
+ #include "hw/pci/pci_regs.h"
++#include "hw/misc/mxcore_accel_regs.h"
+ #include "../../hw/misc/mxdot_ref.h"
+ 
+-#define MX_ID              0x000
+-#define MX_VERSION         0x004
+-#define MX_CTRL            0x008
+-#define MX_STATUS          0x00C
+-#define MX_IRQ_STATUS      0x010
+-#define MX_IRQ_MASK        0x014
+-#define MX_RING_BASE_LO    0x018
+-#define MX_RING_BASE_HI    0x01C
+-#define MX_RING_SIZE       0x020
+-#define MX_RING_TAIL       0x024
+-#define MX_RING_HEAD       0x028
+-#define MX_DONE_SEQ_LO     0x02C
+-#define MX_DONE_SEQ_HI     0x030
+-#define MX_ERROR_CODE      0x034
+-#define MX_BACKEND         0x038
+-#define MX_PROGRESS        0x03C
+-
+-#define CTRL_ENABLE  1u
+-#define CTRL_RESET   2u
+-#define ST_BUSY      1u
+-#define ST_ERROR     2u
+-#define IRQ_DONE     1u
+-#define IRQ_ERROR    2u
+-
+ /* Fixed guest-physical layout inside the default 128 MiB of RAM */
+ #define RING_GPA   0x00100000ull
+ #define MSI_GPA    0x00080000ull
+@@ -126,14 +103,14 @@ static void ring_setup(Mx *m, uint32_t size)
+ static void put_desc(Mx *m, uint32_t idx, uint64_t a, uint64_t b, uint64_t c,
+                      uint32_t M, uint32_t N, uint32_t K, uint64_t seq)
+ {
+-    uint8_t d[64] = {0};
++    uint8_t d[DESC_SIZE] = {0};
+     uint64_t q[3] = {cpu_to_le64(a), cpu_to_le64(b), cpu_to_le64(c)};
+     uint32_t w[4] = {cpu_to_le32(M), cpu_to_le32(N), cpu_to_le32(K), 0};
+     uint64_t s = cpu_to_le64(seq);
+     memcpy(d, q, 24);
+     memcpy(d + 24, w, 16);
+     memcpy(d + 40, &s, 8);
+-    qtest_memwrite(m->qts, RING_GPA + idx * 64ull, d, 64);
++    qtest_memwrite(m->qts, RING_GPA + (uint64_t)idx * DESC_SIZE, d, DESC_SIZE);
+ }
+ 
+ /*
+@@ -276,7 +253,7 @@ static void test_single_gemm(void)
+     assert_c(&m, C_GPA, want, 2, 2);
+     g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 1);
+     g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_DONE);
+-    g_assert_cmphex(rd(&m, MX_STATUS) & (ST_BUSY | ST_ERROR), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS) & (STATUS_BUSY | STATUS_ERROR), ==, 0);
+     g_assert_true(msi_fired(&m));
+     wr(&m, MX_IRQ_STATUS, IRQ_DONE);
+     g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
+@@ -331,7 +308,7 @@ static void check_bad(Mx *m, uint32_t M, uint32_t N, uint32_t K, uint64_t a, uin
+     wr(m, MX_RING_TAIL, 1);
+     qtest_clock_step(m->qts, 10 * 1000 * 1000);
+     g_assert_cmphex(rd(m, MX_ERROR_CODE), ==, code);
+-    g_assert_cmphex(rd(m, MX_STATUS) & ST_ERROR, ==, ST_ERROR);
++    g_assert_cmphex(rd(m, MX_STATUS) & STATUS_ERROR, ==, STATUS_ERROR);
+     g_assert_cmphex(rd(m, MX_IRQ_STATUS) & IRQ_ERROR, ==, IRQ_ERROR);
+     g_assert_true(msi_fired(m));
+     g_assert_cmpuint(done_seq(m), ==, before);
+@@ -361,7 +338,7 @@ static void test_bad_descriptor(void)
+     wr(&m, MX_RING_TAIL, 1);
+     qtest_clock_step(m.qts, 1000000);
+     g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, 4);
+-    g_assert_cmphex(rd(&m, MX_STATUS) & ST_ERROR, ==, ST_ERROR);
++    g_assert_cmphex(rd(&m, MX_STATUS) & STATUS_ERROR, ==, STATUS_ERROR);
+ 
+     /* After reset and a sane ring, a good descriptor works again. */
+     wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
+@@ -372,7 +349,7 @@ static void test_bad_descriptor(void)
+     wr(&m, MX_RING_TAIL, 1);
+     g_assert_true(wait_seq(&m, seq, 10 * 1000 * 1000));
+     assert_c(&m, C_GPA, want, 2, 2);
+-    g_assert_cmphex(rd(&m, MX_STATUS) & ST_ERROR, ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS) & STATUS_ERROR, ==, 0);
+     mx_stop(&m);
+ }
+ 
