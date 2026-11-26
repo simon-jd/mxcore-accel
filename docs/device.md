@@ -27,9 +27,10 @@ y when `PCI_DEVICES` is set.
 | BAR2 | MSI-X table + PBA, 1 vector; no INTx |
 
 I checked that ID `0x1234:0x11f7` is free in QEMU v10.2.4. `PCI_VENDOR_ID_QEMU` (0x1234, `include/hw/pci/pci.h`)
-defines only `PCI_DEVICE_ID_QEMU_VGA` 0x1111. Across `hw/`, the only device ID in the 0x11xx range under that vendor
-is `edu` (0x11e8). The only other `0x11f7` in the tree is a USB vendor ID in a pl2303 quirk table. This is a model,
-not a product, so the ID is not registered with anyone.
+defines `PCI_DEVICE_ID_QEMU_VGA` 0x1111 (`vga-pci`, `bochs-display`) and `PCI_DEVICE_ID_QEMU_IPMI` 0x1112 (the PCI
+IPMI BT and KCS devices). The only other device under that vendor in `hw/` is `edu` (0x11e8). The only other `0x11f7`
+in the tree is a USB vendor ID in a pl2303 quirk table. This is a model, not a product, so the ID is not registered
+with anyone. The device has no FLR or power-management capability.
 
 ## Device interface (BAR0, 4 KiB, little endian)
 
@@ -49,13 +50,16 @@ not a product, so the ID is not registered with anyone.
 | 0x030 | COMPLETED_SEQ_HI | RO | high 32 bits |
 | 0x034 | ERROR_CODE | RO | 0 none; 1 bad size; 2 DMA fault; 3 reserved; 4 ring misconfigured; 5 backend failure |
 | 0x038 | BACKEND | RO | 0 C reference; 1 RTL |
-| 0x03C | PROGRESS | RO | free-running count (mod 2^32) of block dot products computed; kept by CTRL.RESET, zeroed by device reset |
+| 0x03C | PROGRESS | RO | free-running count (mod 2^32) of block dot products computed; kept by CTRL.RESET, zeroed by device reset (see below) |
 
 Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k, u32 flags, u64 seq, u8 rsvd[16]`.
 - A: M rows × (K/32) blocks; B: N columns × (K/32) blocks; each block is a 32-byte slot (16 bytes of elements in the
-  contract's C layout, 1 byte scale, 15 bytes zero). C: row-major M × N `float` bit patterns.
+  contract's C layout, 1 byte scale, 15 bytes zero). C: row-major M × N binary32 bit patterns, each stored as a
+  little-endian 32-bit word.
 - C[i][j] = FP32 sum over the K/32 block results of row i of A and column j of B, added in increasing block order with
-  binary32 round-to-nearest-even after each addition (starting from +0.0).
+  binary32 round-to-nearest-even after each addition (`fp32_add_rne`), starting from +0.0. Because the sum starts
+  from +0.0, C is never -0.0, even when every block result is -0.0. Every NaN in C is `0x7FC00000`, whether it
+  comes from a block result (a scale of 0xFF) or from the sum (a NaN operand, or +Inf + -Inf).
 - Limits: 1 ≤ M, N ≤ 256; 32 ≤ K ≤ 4096, K % 32 == 0. Violations → ERROR_CODE 1, IRQ ERROR, no writes to C.
 - One MSI-X vector; DONE raised per descriptor completed while IRQ_MASK.DONE is set.
 - Fault hooks (QOM properties, set with `qom-set` over QMP, for tests only): `x-fault-delay-ms` (delay each
@@ -74,10 +78,9 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 - **Start.** The device first checks the ring: RING_SIZE must be a power of two in 2..256, RING_BASE must be
   64-byte aligned, RING_BASE + RING_SIZE·64 must not wrap past 2^64, and both TAIL and HEAD must be less than
   RING_SIZE. HEAD can be past the end when RING_SIZE was shrunk without CTRL.RESET. If any check fails, it reports
-  error 4, so the device never fetches a descriptor from outside the ring. It then
-  DMA-reads the descriptor and checks M/N/K (error 1). Next it DMA-reads all of A and B; any failed read or
-  address overflow, including one in the C range, gives error 2. Finally it computes C into a host buffer with
-  the backend. C is not written yet.
+  error 4, so the device never fetches a descriptor from outside the ring. It then DMA-reads the descriptor and
+  checks M/N/K (error 1). Next it DMA-reads all of A and B; any failed read or address overflow, including one in
+  the C range, gives error 2. Finally it computes C into a host buffer with the backend. C is not written yet.
 - **RTL backend thread.** With `backend=rtl` the compute runs on a worker thread ("mxcore-rtl"), off the BQL:
   the Verilated model costs about 0.9 µs per block, so a 256×256×4096 GEMM (8.4M blocks) takes seconds of
   real time and must not freeze the guest's MMIO. The thread hands the result back through a bottom half.
@@ -101,8 +104,11 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
   write reaches anything that resets the device, the BH leaves HEAD, COMPLETED_SEQ and IRQ_STATUS as the reset
   set them.
 - **Errors.** On an error the device drops the in-flight work, sets ERROR_CODE, STATUS.ERROR and IRQ_STATUS.ERROR
-  (with an MSI-X if IRQ_MASK.ERROR is set), and halts. HEAD stays on the failing descriptor and C is not written.
-  Only CTRL.RESET or a device reset clears the error.
+  (with an MSI-X if IRQ_MASK.ERROR is set), and halts. HEAD stays on the failing descriptor and COMPLETED_SEQ does
+  not move. Errors 1, 4 and 5, and error 2 from the descriptor, A or B reads or from a C range that overflows, come
+  before the C write, so C is untouched. A failed C write is different: QEMU's DMA write goes on past the failing
+  part, so any part of the C range that is guest RAM is written, and only the rest (unassigned addresses, the
+  device's own BARs) is not. Only CTRL.RESET or a device reset clears the error.
 - **Interrupts.** Setting IRQ_STATUS bits always works, whatever the mask. If a write to IRQ_MASK enables a bit
   that is already pending, the device sends an MSI-X at once, so no interrupt is lost when the driver unmasks.
 - **STATUS.BUSY** reads 1 while a descriptor is in flight, or while the device is enabled, not in error, and
@@ -113,8 +119,10 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 - **CTRL.RESET** cancels in-flight work, including a held completion, so C is never written. It clears HEAD,
   TAIL, ERROR_CODE, STATUS.ERROR and IRQ_STATUS. It keeps RING_BASE, RING_SIZE, IRQ_MASK, COMPLETED_SEQ and the
   ENABLE bit written in the same access. RESET reads back as 0.
-- **Device reset** (system reset or FLR) sets every register back to its power-on value: everything is 0 except
-  ID, VERSION and BACKEND. The fault hooks are not register state, and reset leaves them alone.
+- **Device reset** (a system reset; the device has no FLR) sets every register back to its power-on value:
+  everything is 0 except ID, VERSION and BACKEND. The fault hooks are not register state, and reset leaves them
+  alone. With `backend=rtl`, a computation cancelled by a reset stops only at the end of the C row it is on. So
+  PROGRESS can still grow by up to N·K/32 blocks after a device reset (or a CTRL.RESET).
 - **Migration** is not supported; the vmstate is marked unmigratable.
 
 ## Tests
