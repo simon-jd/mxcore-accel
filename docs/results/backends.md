@@ -14,7 +14,7 @@ Everything else (descriptor ring, DMA, fp32 accumulation over K with `fp32_add_r
 | Check | C | RTL |
 |---|---|---|
 | Host: H1's vectors (expected values from H1's Python reference model; `scripts/check-ref-vs-h1.sh`, C) and those plus `tests/host/sample.vec` (`make rtl-test`, RTL) | 101,276 lines, 0 mismatches | 101,283 lines, 0 mismatches (one at a time and streamed in batches of 4096) |
-| qtests (`scripts/run-qtests.sh`, `MXCORE_QTEST_BACKEND=rtl`) | 12/12 | 11/11 (`fault_hooks` skipped: needs exact virtual-clock timing). Counts from R4 in [runs.md](runs.md) |
+| qtests (`scripts/run-qtests.sh`, `MXCORE_QTEST_BACKEND=rtl`) | 13/13 | 12/12 (`fault_hooks` skipped: needs exact virtual-clock timing; `fault_error` runs on both). Counts from R5 in [runs.md](runs.md) |
 | Guest suite, KASAN kernel (`scripts/run-vm.sh`, `MXCORE_DEVICE=...,backend=rtl,rtl-lib=...`) | PASS | PASS |
 
 What each row proves differs by backend. The guest GEMM checks and the qtest `single_gemm` compare the device's C
@@ -25,15 +25,16 @@ The arithmetic is checked on the host only: `mxdot_ref` against H1's vectors (in
 `scripts/check-ref-vs-h1.sh`) and against a host-double oracle, and `fp32_add_rne` against host float addition
 (`make host-test`).
 
-With `backend=rtl` the same guest checks compare H1's RTL with `mxdot_ref`, but only on what those cases contain.
-Every guest and qtest case draws its scales from 118..137 (`scripts/gen-gemm-case.py`, the qtest's `rand_blocks`), so
-every block result is exact and normal (or +0 when the block cancels), and the sum over K is the device's
-`fp32_add_rne` on both sides. End to end, the RTL run therefore checks H1's element decoding, products, signs and
-scale handling for such blocks, and the glue around the model (handshake, streamed batches, worker thread,
-PROGRESS). It does not check rounding: NaN scales, overflow to Inf, subnormal results and their ties, and signed zero
-never reach the device, and the K-sum is never compared with an independent implementation. Those cases are checked
-on the host: `make rtl-test` runs H1's vectors through the RTL (H1's directed set covers each of these classes), and
-`make host-test` covers `mxdot_ref` and `fp32_add_rne` as above.
+With `backend=rtl` the same guest checks compare H1's RTL with `mxdot_ref`. The ordinary guest and qtest cases draw
+their scales from 118..137 (`scripts/gen-gemm-case.py`, the qtest's `rand_blocks`), so those block results are exact
+and normal (or +0 when the block cancels). `gemm_extremes` is the guest end-to-end check that goes further, on C and
+on RTL (R5 in [runs.md](runs.md)): NaN from an E8M0 NaN scale and from Inf + (-Inf); +/-Inf from overflow; FP32
+subnormal results; and round-to-minus-zero block results, which sum to +0 because the K-sum starts at +0.0
+([docs/device.md](../device.md)). Each R5 suite printed
+`gemm_extremes: bit-exact, 24 elements, nan 10 inf 2 subnormal 3 negzero 0 zero_from_negzero 1`.
+C never holds -0: `negzero` is 0 and `zero_from_negzero` is 1. The same classes are also checked on the host:
+`make rtl-test` runs H1's vectors through the RTL (H1's directed set covers each of them), and `make host-test`
+covers `mxdot_ref` and `fp32_add_rne` as above.
 
 ## Wall time per GEMM
 
@@ -41,7 +42,7 @@ Measured in the guest (KVM, KASAN+lockdep kernel) from the submit ioctl to the w
 `mxgemm_test small|max`. The table is one run, R2 in [runs.md](runs.md) (`env MXCORE_SOURCES=<main checkout>/third_party
 scripts/check-all.sh --clean` in a clean worktree at `4533804` on 2026-11-25, logs `out/wt1/serial-c-kasan.log` and
 `out/wt1/serial-rtl-kasan.log`, git-ignored). The host was shared with other work (load average about 35), so all
-times below are host-dependent; the line under the table gives the range over all runs that day.
+times below are host-dependent; the line under the table gives the range over R0–R5.
 
 | GEMM (M×N×K) | Blocks | C | RTL | RTL / C |
 |---|---|---|---|---|
@@ -49,27 +50,29 @@ times below are host-dependent; the line under the table gives the range over al
 | 256×256×4096 (`max`), first run | 8,388,608 | 722.4 ms | 10,451.2 ms (20 timeout extensions) | 14× |
 | 256×256×4096 (`max`), after the 60 s stress | 8,388,608 | 356.1 ms | 10,344.8 ms (20 timeout extensions) | 29× |
 
-Range over the KASAN-kernel runs R0–R4 in [runs.md](runs.md): `small` 0.3–1.8 ms C,
-0.4–2.8 ms RTL; `max` first run 345–757 ms C, 8,244–10,451 ms RTL (16–20 extensions); `max` after the stress
-338–786 ms C, 8,362–10,345 ms RTL. At a few ms, `small` is mostly scheduling noise on a loaded host.
+Range over the KASAN-kernel runs R0–R5 in [runs.md](runs.md): `small` 0.3–1.8 ms C (R4 and R5 set 0.3, R3 sets 1.8),
+0.4–2.8 ms RTL (R3 sets 0.4, R2 sets 2.8); `max` first run 345–757 ms C (R4 sets 345.0, R3 sets 757.2),
+8,244–10,451 ms RTL (R4 sets 8,244.3, R2 sets 10,451.2; 16–20 extensions, R4 and R5 set 16, R2 sets 20); `max` after
+the stress 338–786 ms C (R0 sets 338.2, R1 sets 786.0), 8,238.9–10,344.8 ms RTL (R5 sets 8,238.9, R2 sets 10,344.8).
+At a few ms, `small` is mostly scheduling noise on a loaded host.
 
 The device's own cost for the small case is tiny: 1 µs + 32 × 2 ns ≈ 1.1 µs of virtual time, and with RTL 32 blocks
 at the host rates below add well under 0.1 ms. The measured 0.3–2.8 ms is the guest software path around it: the
 submit ioctl, `drm_sched` handing the job to `run_job`, the doorbell, the MSI-X interrupt and the driver's IRQ thread,
-and the waiter waking up. For the max case the RTL backend costs about 0.98–1.25 µs per block over R0–R4 (each run's first RTL max in [runs.md](runs.md), divided by 8,388,608 blocks: 0.98 µs is R4's 8,244.3 ms, 1.25 µs is R2's 10,451.2 ms). On the host,
+and the waiter waking up. For the max case the RTL backend costs about 0.98–1.25 µs per block over R0–R5 (each run's first RTL max in [runs.md](runs.md), divided by 8,388,608 blocks: 0.98 µs is R4's 8,244.3 ms, 1.25 µs is R2's 10,451.2 ms; R5's 8,267.8 ms is inside that). On the host,
 `mxdot_tool --rtl` (`make rtl-test`) costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle)
-and about 1.7–2.7 µs per isolated call (latency 2 plus handshake; R4 measured 1,687 ns), depending on host load. Measured values
+and about 1.7–2.7 µs per isolated call (latency 2 plus handshake). R5 sets the low end of the list below, 907 ns streamed and 1,674 ns isolated. Measured values
 (streamed / isolated):
 1,012 / 2,183 ns in R0 (`out/rtl-test-fix-wt.log`), 1,180 / 2,591 ns in R1, 955 / 1,766 ns in R2
-(`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 923 / 1,687 ns in R4, 1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not
+(`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 923 / 1,687 ns in R4, 907 / 1,674 ns in R5, 1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not
 a full regression), 920 / 1,706 ns on a less loaded host (`out/rtl-test-3e73790.log`).
 
 Stress throughput (60 s of mixed jobs with fault injection, same fault schedule for both) was 6,951 jobs completed
-with C and 2,434 with RTL in R2; 8 and 9 resets (range over R0–R4: 5,247–8,110 C, 2,434–2,814 RTL, 8–10 resets).
+with C and 2,434 with RTL in R2; 8 and 9 resets (range over R0–R5: 5,247–8,110 C, set by R1 and R4; 2,434–2,858 RTL, set by R2 and R5; 8–10 resets).
 
 ## What the RTL speed forced
 
-At 10.3–10.5 s in the run above (8.2–10.5 s over R0–R4) the max GEMM is far past the driver's 500 ms job timeout.
+At 10.3–10.5 s in the run above (8.2–10.5 s over R0–R5) the max GEMM is far past the driver's 500 ms job timeout.
 Two changes make that work without weakening hang detection:
 
 1. **Device.** RTL computation runs on the `mxcore-rtl` worker thread, so guest MMIO and the vCPUs keep running.

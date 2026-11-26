@@ -5,8 +5,8 @@ ran them. This file keeps their result lines in the repository. Each run section
 `scripts/summarize-run.sh <out/check> <out> <check-all summary> <title>` on that run's logs; every number in it can
 be regenerated with `scripts/check-all.sh --clean` (host-dependent wall times vary, see the ranges in README).
 
-R0-R3 ran on 2026-11-25 and R4 on 2026-11-26 UTC. All are `scripts/check-all.sh --clean` from a clean detached
-worktree on a shared host: R0, R2, R3 and R4 with `env MXCORE_SOURCES=<main checkout>/third_party`, R1 with sources
+R0-R3 ran on 2026-11-25, and R4 and R5 on 2026-11-26 UTC. All are `scripts/check-all.sh --clean` from a clean detached
+worktree on a shared host: R0, R2, R3, R4 and R5 with `env MXCORE_SOURCES=<main checkout>/third_party`, R1 with sources
 fetched from the network:
 
 | Run | Commit | Load average | Where the lines are |
@@ -15,11 +15,14 @@ fetched from the network:
 | R1, round-2 recheck | `ebfb339` | 27-32 | `docs/review/recheck-round2.md`, "Reproduction table" (that run used network sources; its C/KCSAN run 1 failed on the KCSAN filter, round-2 recheck I-1) |
 | R2, round-2 fixes, data run | `4533804` | ~35 | below |
 | R3, round-2 fixes, final | `bf715ae` | 29-39 | below (its C/KCSAN run had the core-IRQ KCSAN report of round-2 recheck I-1 again, with the idle task interrupted; classified `other`) |
-| R4, refactor | `1ce66f9` | 2.32-39.40 | below (no KCSAN report in its C/KCSAN log) |
+| R4, refactor | `1ce66f9` | 2.32-39.40 | below, and the build host's R4 evidence archive (no KCSAN report in its C/KCSAN log; out/check step logs are gone) |
+| R5, fix run | `03bf083` | 2.84-37.78 | below, and the build host's R5 evidence archive |
 
-Ranges quoted in README and `docs/results/` are min-max over R0-R4 (R1's values as the round-2 recheck reported them).
+Ranges quoted in README and `docs/results/` are min-max over R0-R5 (R1's values as the round-2 recheck reported them).
 R4's load average is the min-max of `/proc/loadavg`'s 1-minute field, 23 samples taken every 30 s during the run
 (2.32 to 39.40). The run started at 2026-11-26T07:31:24Z, which is 2026-11-25 on this machine's local clock.
+R5's 1-minute load average, sampled the same way, was 2.84-37.78 over 23 samples. It started at 2026-11-26T16:10:08Z
+and finished at 2026-11-26T16:21:21Z.
 
 ## Single-test evidence logs
 
@@ -579,3 +582,215 @@ MXCORE-TEST: PASS
 
 
 R4's C/KCSAN serial log has no `BUG: KCSAN` line. The 1-minute load samples and the start time are in the table above.
+R4's surviving logs are in the build host's R4 evidence archive:
+check-all.log, serial-c-kasan.log, serial-c-kcsan.log, serial-rtl-kasan.log, loadavg.log, r4-summary.md,
+started.txt, finished.txt and head.txt. Its out/check step logs are gone, because build/r4-wt was deleted by a
+later `check-all --clean`.
+
+## R5: 03bf083 (fix run)
+
+```
+fetch-sources          ok   (3s)
+devbox                 ok   (1s)
+host-test              ok   (3s)
+ref-vs-h1              ok   (0s)
+rtl-backend            ok   (3s)
+rtl-test               ok   (1s)
+qemu                   ok   (33s)
+qtest-c                ok   (2s)
+qtest-rtl              ok   (2s)
+kernel-kasan           ok   (124s)
+kernel-kcsan           ok   (107s)
+driver-kasan           ok   (2s)
+driver-kcsan           ok   (2s)
+guest-tests            ok   (10s)
+initramfs-c-kasan      ok   (0s)
+vm-c-kasan             ok   (121s)
+initramfs-c-kcsan      ok   (1s)
+vm-c-kcsan             ok   (121s)
+initramfs-rtl-kasan    ok   (1s)
+vm-rtl-kasan           ok   (136s)
+check-all: PASS
+```
+
+```
+host-test.log:
+PASS: 6000036 checks, 0 failures
+checked 7 mismatches 0 parse-errors 0
+test-check-serial: PASS
+test-guest-kmemleak: PASS
+test-doc-links: PASS
+test-fetch-sources: PASS
+test-judge-run: PASS
+test-check-all: PASS
+test-pins: PASS
+test-build-qemu: PASS
+test-guest-list: PASS
+
+qtest-c.log:
+ok 1 /x86_64/mxcore-accel/ids_and_defaults
+ok 2 /x86_64/mxcore-accel/single_gemm
+ok 3 /x86_64/mxcore-accel/ring_wraparound
+ok 4 /x86_64/mxcore-accel/bad_descriptor
+ok 5 /x86_64/mxcore-accel/reset_clears
+ok 6 /x86_64/mxcore-accel/self_dma
+ok 7 /x86_64/mxcore-accel/ring_shrunk
+ok 8 /x86_64/mxcore-accel/ring_checks
+ok 9 /x86_64/mxcore-accel/reset_inflight
+ok 10 /x86_64/mxcore-accel/stall_release
+ok 11 /x86_64/mxcore-accel/irq_unmask_pending
+ok 12 /x86_64/mxcore-accel/fault_error
+ok 13 /x86_64/mxcore-accel/fault_hooks
+
+qtest-rtl.log:
+ok 1 /x86_64/mxcore-accel/ids_and_defaults
+ok 2 /x86_64/mxcore-accel/single_gemm
+ok 3 /x86_64/mxcore-accel/ring_wraparound
+ok 4 /x86_64/mxcore-accel/bad_descriptor
+ok 5 /x86_64/mxcore-accel/reset_clears
+ok 6 /x86_64/mxcore-accel/self_dma
+ok 7 /x86_64/mxcore-accel/ring_shrunk
+ok 8 /x86_64/mxcore-accel/ring_checks
+ok 9 /x86_64/mxcore-accel/reset_inflight
+ok 10 /x86_64/mxcore-accel/stall_release
+ok 11 /x86_64/mxcore-accel/irq_unmask_pending
+ok 12 /x86_64/mxcore-accel/fault_error
+
+ref-vs-h1.log:
+checked 101276 mismatches 0 parse-errors 0
+
+rtl-test.log:
+rtl: 101283 blocks one at a time (1674 ns each), streamed (907 ns each), 405185 cycles
+checked 101283 mismatches 0 parse-errors 0
+```
+
+Serial `serial-c-kasan.log`:
+
+```
+probe: kmemleak clean
+small: 4x4x64 seq 1 bit-exact, 0.3 ms submit to done, backend c, timeout extensions +0, resets +0
+max: 256x256x4096 seq 2 bit-exact, 574.9 ms submit to done, backend c, timeout extensions +0, resets +0
+multi: 4 processes x 16 jobs ok, completed seq 2 -> 66
+threads: 4 threads on one fd for 10 s, 4992 jobs ok and bit-exact, completed seq 66 -> 5058
+threads: kmemleak clean
+bad: 19 invalid submits rejected, device untouched
+uapi_negatives: 11 negative cases ok, minimum shape ok
+shared_bo_offsets: bit-exact, 2 submits with non-zero offsets
+gemm_extremes: bit-exact, 24 elements, nan 10 inf 2 subnormal 3 negzero 0 zero_from_negzero 1
+close_queued: job completed after handles closed, BOs freed
+close_queued: kmemleak clean
+wait_timeout: -ETIMEDOUT while stalled, completed after
+lost_irq: recovered after 500 ms without a reset, next 4 jobs in 0 ms
+reset_waiting: pid 210 status -5 after 720 ms
+reset_waiting: pid 211 status 0 after 733 ms
+reset_waiting: 1 ok, 0 -ETIMEDOUT, 1 -EIO, resets 0 -> 1
+stall_inflight: stall set 315 ms after submit, PROGRESS last moved at 301 ms, reset at 1025 ms: 710 ms after the device stopped (job_timeout_ms 500), extensions +0, backend c
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 601 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+hang_under_load: guilty -EIO after 722 ms, 15 jobs pushed meanwhile
+error_under_load: guilty -EIO after 9 ms, 2 jobs pushed meanwhile, error resets +1
+hang_after_nohang: guilty -EIO after 534 ms, 5 jobs pushed meanwhile
+small: 4x4x64 seq 5103 bit-exact, 0.1 ms submit to done, backend c, timeout extensions +0, resets +0
+reload_after_jobs: driver reloaded, device DONE_SEQ_LO 0x000013ef
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 601 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+reload_after_jobs: kmemleak clean
+kill_inflight: killed with 8 jobs on the ring, bystander ok, device completed 12 descriptors, everything freed
+kill_inflight: kmemleak clean
+stress: 60s, 7873 ok, 0 -ETIMEDOUT, 8 -EIO, 1223 abandoned; 45 kills, 21 stalls (5 >= 1000 ms, 5 with a job and frozen seq/progress, 5 reset before release), 36 irq drops, 33 delay changes; resets +8, lost irqs +38
+max: 256x256x4096 seq 9325 bit-exact, 343.2 ms submit to done, backend c, timeout extensions +0, resets +0
+stress: kmemleak clean
+MXCORE-TEST: PASS
+```
+
+Serial `serial-c-kcsan.log`:
+
+```
+probe: kmemleak clean
+small: 4x4x64 seq 1 bit-exact, 1.0 ms submit to done, backend c, timeout extensions +0, resets +0
+max: 256x256x4096 seq 2 bit-exact, 348.8 ms submit to done, backend c, timeout extensions +0, resets +0
+multi: 4 processes x 16 jobs ok, completed seq 2 -> 66
+threads: 4 threads on one fd for 10 s, 4992 jobs ok and bit-exact, completed seq 66 -> 5058
+threads: kmemleak clean
+bad: 19 invalid submits rejected, device untouched
+uapi_negatives: 11 negative cases ok, minimum shape ok
+shared_bo_offsets: bit-exact, 2 submits with non-zero offsets
+gemm_extremes: bit-exact, 24 elements, nan 10 inf 2 subnormal 3 negzero 0 zero_from_negzero 1
+close_queued: job completed after handles closed, BOs freed
+close_queued: kmemleak clean
+wait_timeout: -ETIMEDOUT while stalled, completed after
+lost_irq: recovered after 506 ms without a reset, next 4 jobs in 1 ms
+reset_waiting: pid 213 status -5 after 724 ms
+reset_waiting: pid 214 status 0 after 736 ms
+reset_waiting: 1 ok, 0 -ETIMEDOUT, 1 -EIO, resets 0 -> 1
+stall_inflight: stall set 344 ms after submit, PROGRESS last moved at 306 ms, reset at 1040 ms: 696 ms after the device stopped (job_timeout_ms 500), extensions +0, backend c
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 601 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+hang_under_load: guilty -EIO after 728 ms, 15 jobs pushed meanwhile
+error_under_load: guilty -EIO after 4 ms, 2 jobs pushed meanwhile, error resets +1
+hang_after_nohang: guilty -EIO after 535 ms, 5 jobs pushed meanwhile
+small: 4x4x64 seq 5103 bit-exact, 0.1 ms submit to done, backend c, timeout extensions +0, resets +0
+reload_after_jobs: driver reloaded, device DONE_SEQ_LO 0x000013ef
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 601 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+reload_after_jobs: kmemleak clean
+kill_inflight: killed with 8 jobs on the ring, bystander ok, device completed 12 descriptors, everything freed
+kill_inflight: kmemleak clean
+stress: 60s, 7611 ok, 0 -ETIMEDOUT, 7 -EIO, 1182 abandoned; 45 kills, 21 stalls (5 >= 1000 ms, 5 with a job and frozen seq/progress, 5 reset before release), 36 irq drops, 33 delay changes; resets +8, lost irqs +38
+max: 256x256x4096 seq 8978 bit-exact, 343.0 ms submit to done, backend c, timeout extensions +0, resets +0
+stress: kmemleak clean
+MXCORE-TEST: PASS
+```
+
+Serial `serial-rtl-kasan.log`:
+
+```
+probe: kmemleak clean
+small: 4x4x64 seq 1 bit-exact, 1.0 ms submit to done, backend rtl, timeout extensions +0, resets +0
+max: 256x256x4096 seq 2 bit-exact, 8267.8 ms submit to done, backend rtl, timeout extensions +16, resets +0
+multi: 4 processes x 16 jobs ok, completed seq 2 -> 66
+threads: 4 threads on one fd for 10 s, 4992 jobs ok and bit-exact, completed seq 66 -> 5058
+threads: kmemleak clean
+bad: 19 invalid submits rejected, device untouched
+uapi_negatives: 11 negative cases ok, minimum shape ok
+shared_bo_offsets: bit-exact, 2 submits with non-zero offsets
+gemm_extremes: bit-exact, 24 elements, nan 10 inf 2 subnormal 3 negzero 0 zero_from_negzero 1
+close_queued: job completed after handles closed, BOs freed
+close_queued: kmemleak clean
+wait_timeout: -ETIMEDOUT while stalled, completed after
+lost_irq: recovered after 506 ms without a reset, next 4 jobs in 1 ms
+reset_waiting: pid 208 status -5 after 722 ms
+reset_waiting: pid 209 status 0 after 731 ms
+reset_waiting: 1 ok, 0 -ETIMEDOUT, 1 -EIO, resets 0 -> 1
+stall_inflight: stall set 319 ms after submit, PROGRESS last moved at 300 ms, reset at 1034 ms: 715 ms after the device stopped (job_timeout_ms 500), extensions +0, backend rtl
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 600 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+hang_under_load: guilty -EIO after 722 ms, 15 jobs pushed meanwhile
+error_under_load: guilty -EIO after 12 ms, 3 jobs pushed meanwhile, error resets +1
+hang_after_nohang: guilty -EIO after 660 ms, 5 jobs pushed meanwhile
+small: 4x4x64 seq 5104 bit-exact, 0.2 ms submit to done, backend rtl, timeout extensions +0, resets +0
+reload_after_jobs: driver reloaded, device DONE_SEQ_LO 0x000013f0
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 600 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+reload_after_jobs: kmemleak clean
+kill_inflight: killed with 8 jobs on the ring, bystander ok, device completed 12 descriptors, everything freed
+kill_inflight: kmemleak clean
+stress: 60s, 2858 ok, 0 -ETIMEDOUT, 8 -EIO, 515 abandoned; 45 kills, 22 stalls (5 >= 1000 ms, 5 with a job and frozen seq/progress, 5 reset before release), 36 irq drops, 33 delay changes; resets +9, lost irqs +35
+max: 256x256x4096 seq 3613 bit-exact, 8238.9 ms submit to done, backend rtl, timeout extensions +16, resets +0
+stress: kmemleak clean
+MXCORE-TEST: PASS
+```
+
+
+R5 started at 2026-11-26T16:10:08Z and finished at 2026-11-26T16:21:21Z. The 1-minute load average, from `/proc/loadavg` sampled every 30 s, was 2.84-37.78 over 23 samples. R5's C/KCSAN serial log has no `BUG: KCSAN` line. The archive is the build host's R5 evidence archive:
+
+```
+r5-check-all.log
+r5-serial-c-kasan.log
+r5-serial-c-kcsan.log
+r5-serial-rtl-kasan.log
+r5-qtest-c.log
+r5-qtest-rtl.log
+r5-host-test.log
+r5-ref-vs-h1.log
+r5-rtl-test.log
+r5-out.tar.xz
+r5-loadavg.log
+r5-summary.md
+r5-meta.txt
+r5-listing.txt
+```
