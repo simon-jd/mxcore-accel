@@ -26,7 +26,7 @@
 #define MXCORE_DONE_SEQ_HI	0x030
 #define MXCORE_ERROR_CODE	0x034
 #define MXCORE_BACKEND		0x038
-#define MXCORE_PROGRESS		0x03C	/* free-running count of block dot products computed */
+#define MXCORE_PROGRESS		0x03C	/* free-running count of block dot products */
 
 #define MXCORE_CTRL_ENABLE	BIT(0)
 #define MXCORE_CTRL_RESET	BIT(1)
@@ -40,11 +40,13 @@
 #define MXCORE_ERR_BAD_SIZE	1
 #define MXCORE_ERR_DMA		2
 #define MXCORE_ERR_RING		4
+#define MXCORE_ERR_BACKEND	5
 
 #define MXCORE_RING_ENTRIES	256
 #define MXCORE_MAX_MN		256
 #define MXCORE_MIN_K		32
 #define MXCORE_MAX_K		4096
+#define MXCORE_BLOCK_ELEMS	32	/* E2M1 elements per MXFP4 block, so K % 32 == 0 */
 #define MXCORE_BLOCK_SLOT	32	/* bytes per MXFP4 block in A/B */
 
 struct mxcore_desc {
@@ -58,6 +60,7 @@ struct mxcore_desc {
 	__le64 seq;
 	u8 rsvd[16];
 };
+
 static_assert(sizeof(struct mxcore_desc) == 64);
 
 #endif

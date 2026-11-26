@@ -28,12 +28,15 @@ static const struct drm_gem_object_funcs mxcore_bo_funcs = {
 
 struct drm_gem_object *mxcore_gem_create_object(struct drm_device *drm, size_t size)
 {
-	struct mxcore_bo *bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	struct mxcore_bo *bo = kzalloc_obj(*bo);
 
 	if (!bo)
 		return ERR_PTR(-ENOMEM);
 	bo->dma.base.funcs = &mxcore_bo_funcs;
-	/* Debug counter only: if drm_gem_object_init() then fails, the helper kfree()s without ->free. */
+	/*
+	 * Debug counter only: if drm_gem_object_init() then fails, the helper kfree()s the
+	 * object without calling ->free.
+	 */
 	atomic_inc(&to_mxcore(drm)->bo_count);
 	return &bo->dma.base;
 }

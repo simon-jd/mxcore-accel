@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * mxcore-accel: DRM accel driver for the mxcore-accel MXFP4 GEMM device (QEMU model, docs/device.md).
+ * mxcore-accel: DRM accel driver for the mxcore-accel MXFP4 GEMM device
+ * (QEMU model, docs/device.md).
  */
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
@@ -34,7 +35,8 @@ static irqreturn_t mxcore_irq_thread(int irq, void *arg)
 
 	if (!st)
 		return IRQ_NONE;
-	mx_wr(mx, MXCORE_IRQ_STATUS, st);	/* ack first: a completion after this raises a new MSI */
+	/* Ack first: a completion after this raises a new MSI. */
+	mx_wr(mx, MXCORE_IRQ_STATUS, st);
 	atomic_inc(&mx->irq_count);
 	mxcore_job_irq(mx, st);
 	return IRQ_HANDLED;
@@ -91,7 +93,7 @@ DEFINE_SHOW_ATTRIBUTE(mxcore_regs);
 
 static int mxcore_open(struct drm_device *drm, struct drm_file *file)
 {
-	struct mxcore_file *mf = kzalloc(sizeof(*mf), GFP_KERNEL);
+	struct mxcore_file *mf = kzalloc_obj(*mf);
 	int ret;
 
 	if (!mf)
@@ -109,7 +111,7 @@ static void mxcore_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct mxcore_file *mf = file->driver_priv;
 
-	/* Jobs on the ring keep their own buffer references; this file's entity and fence handles go. */
+	/* Jobs on the ring keep their own buffer references; the entity and fences go. */
 	mxcore_file_fini(mf);
 	kfree(mf);
 }
@@ -209,10 +211,12 @@ static void mxcore_remove(struct pci_dev *pdev)
 	debugfs_remove_recursive(mx->debugfs);
 	/* New ioctls fail with -ENODEV from here on; run_job and the timeout handler bail out. */
 	drm_dev_unplug(&mx->drm);
-	mxcore_job_cancel_all(mx, -ENODEV);	/* stops the device, fails the jobs on the ring */
+	/* Stop the device and fail the jobs on the ring. */
+	mxcore_job_cancel_all(mx, -ENODEV);
 	/*
-	 * devres frees the IRQ (synchronizing the thread), the ring and the BAR mapping after this; the
-	 * scheduler is finalised when the last open file goes (drmm action, mxcore_job_init()).
+	 * devres frees the IRQ (synchronizing the thread), the ring and the BAR mapping after
+	 * this; the scheduler is finalised when the last open file goes (drmm action,
+	 * mxcore_job_init()).
 	 */
 }
 

@@ -24,27 +24,29 @@ struct mxcore_dev {
 	int irq;
 
 	/*
-	 * One drm_sched instance feeds the single hardware ring; each open file is an entity. Its credit
-	 * limit is RING_ENTRIES - 1 (one job = one descriptor), so run_job never finds the ring full.
+	 * One drm_sched instance feeds the single hardware ring; each open file is an entity.
+	 * Its credit limit is RING_ENTRIES - 1 (one job = one descriptor), so run_job never
+	 * finds the ring full.
 	 */
 	struct drm_gpu_scheduler sched;
 	struct drm_gpu_scheduler *scheds[1];
-	struct mutex submit_lock;	/* job arm + push + user seq, so seqs follow push order */
-	u64 user_seq;			/* last seq returned by SUBMIT; READ_ONCE outside submit_lock */
+	/* Serialises job arm + push + user seq, so seqs follow push order. */
+	struct mutex submit_lock;
+	u64 user_seq;			/* last seq SUBMIT returned; READ_ONCE when unlocked */
 
-	/* Descriptor ring (coherent DMA): written by run_job and by reset replay, under ring_lock. */
+	/* Descriptor ring (coherent DMA), written by run_job and by the reset replay. */
 	struct mxcore_desc *ring;
 	dma_addr_t ring_dma;
-	struct mutex ring_lock;
+	struct mutex ring_lock;		/* ring, tail, hw_seq */
 	u32 tail;
 	u64 hw_seq;			/* last seq written to a descriptor */
 	u64 fence_context;
 
-	/* Jobs on the ring, oldest first; job_lock is also the hardware fences' lock. */
+	/* Jobs on the ring, oldest first. job_lock is also the hardware fences' lock. */
 	spinlock_t job_lock;
 	struct list_head inflight;
 	u32 inflight_cnt;
-	u32 hw_err;			/* ERROR_CODE latched by the IRQ thread, consumed by the reset */
+	u32 hw_err;			/* ERROR_CODE latched by the IRQ thread for the reset */
 
 	struct dentry *debugfs;
 	atomic_t irq_count;
@@ -54,18 +56,19 @@ struct mxcore_dev {
 	atomic_t timeouts;
 	atomic_t lost_irqs;
 	atomic_t extensions;		/* timeouts let run on because PROGRESS moved */
-	atomic_t timeout_calls;		/* mxcore_timedout_job entries, whatever the outcome */
+	atomic_t timeout_calls;		/* mxcore_timedout_job entries, any outcome */
 	atomic_t probe_finished;	/* timeouts whose job finished during the progress probe */
 };
 
-/* A job whose timeout fires while the device is still making progress gets at most this many more. */
+/* A job whose timeout fires while the device still makes progress gets at most this many more. */
 #define MXCORE_MAX_EXTENSIONS	120
 /*
- * "Still making progress" means PROGRESS moves (or the job finishes) within this window at the timeout,
- * polled every MXCORE_PROGRESS_POLL_MS. The slowest legitimate rate is backend=rtl on the largest K (4096):
- * one output element, +128 to PROGRESS, about every 0.13 ms. The window is much longer than that so that
- * a backend thread the host deschedules for up to ~200 ms (a loaded host) is not reset; a hung job pays
- * for it with a reset up to 200 ms later.
+ * "Still making progress" means PROGRESS moves (or the job finishes) within this window at
+ * the timeout, polled every MXCORE_PROGRESS_POLL_MS. The slowest legitimate rate is
+ * backend=rtl on the largest K (4096): one output element, +128 to PROGRESS, about every
+ * 0.13 ms. The window is much longer than that so that a backend thread the host deschedules
+ * for up to ~200 ms (a loaded host) is not reset; a hung job pays for it with a reset up to
+ * 200 ms later.
  */
 #define MXCORE_PROGRESS_PROBE_MS	200
 #define MXCORE_PROGRESS_POLL_MS		10
@@ -88,7 +91,7 @@ static inline void mx_wr(struct mxcore_dev *mx, u32 reg, u32 val)
 /* Per open file. */
 struct mxcore_file {
 	struct drm_sched_entity entity;
-	struct xarray fences;		/* user seq -> scheduler "finished" fence of this file's jobs */
+	struct xarray fences;		/* user seq -> scheduler "finished" fence */
 };
 
 struct mxcore_bo {
@@ -99,7 +102,7 @@ struct mxcore_job {
 	struct drm_sched_job base;
 	struct mxcore_dev *mx;
 	struct drm_gem_object *bo[3];	/* A, B, C; held until free_job */
-	struct mxcore_desc desc;	/* ready at submit; seq filled in by run_job, reused by replay */
+	struct mxcore_desc desc;	/* built at submit; run_job sets seq; replay reuses it */
 	struct dma_fence *hw_fence;	/* allocated at submit, initialised by run_job */
 	bool hw_fence_live;		/* dma_fence_init() done: release with put, else kfree */
 	u32 extensions;			/* timeouts extended so far (timeout handler only) */

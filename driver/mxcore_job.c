@@ -2,12 +2,13 @@
 /*
  * mxcore-accel jobs.
  *
- * SUBMIT validates a GEMM, pins its three buffers in a job and pushes it to the file's drm_sched entity;
- * the returned seq names the job's scheduler "finished" fence in a per-file table that WAIT looks up.
- * The scheduler calls run_job in order, which writes the descriptor to the ring and returns a hardware
- * fence. The device completes descriptors in ring order; the IRQ thread signals the hardware fence of
- * every job up to COMPLETED_SEQ and the scheduler propagates that to the finished fence and frees the
- * job (dropping the buffer references) in free_job. Timeouts and device errors: mxcore_reset.c.
+ * SUBMIT validates a GEMM, pins its three buffers in a job and pushes it to the file's
+ * drm_sched entity; the returned seq names the job's scheduler "finished" fence in a per-file
+ * table that WAIT looks up. The scheduler calls run_job in order, which writes the descriptor
+ * to the ring and returns a hardware fence. The device completes descriptors in ring order;
+ * the IRQ thread signals the hardware fence of every job up to COMPLETED_SEQ, and the
+ * scheduler propagates that to the finished fence and frees the job (dropping the buffer
+ * references) in free_job. Timeouts and device errors: mxcore_reset.c.
  */
 #include <linux/jiffies.h>
 #include <linux/module.h>
@@ -85,7 +86,8 @@ void mxcore_ring_push(struct mxcore_dev *mx, struct mxcore_job *job)
 {
 	mx->ring[mx->tail] = job->desc;
 	mx->tail = (mx->tail + 1) % MXCORE_RING_ENTRIES;
-	mx_wr(mx, MXCORE_RING_TAIL, mx->tail);	/* writel orders the descriptor stores before it */
+	/* writel orders the descriptor stores before the doorbell. */
+	mx_wr(mx, MXCORE_RING_TAIL, mx->tail);
 }
 
 static u64 mxcore_read_done_seq(struct mxcore_dev *mx)
@@ -160,7 +162,8 @@ static struct dma_fence *mxcore_run_job(struct drm_sched_job *sched_job)
 
 	mutex_lock(&mx->ring_lock);
 	mx->hw_seq++;
-	dma_fence_init(job->hw_fence, &mxcore_hw_fence_ops, &mx->job_lock, mx->fence_context, mx->hw_seq);
+	dma_fence_init(job->hw_fence, &mxcore_hw_fence_ops, &mx->job_lock, mx->fence_context,
+		       mx->hw_seq);
 	job->hw_fence_live = true;
 	job->desc.seq = cpu_to_le64(mx->hw_seq);
 
@@ -199,7 +202,8 @@ int mxcore_job_init(struct mxcore_dev *mx)
 	const struct drm_sched_init_args args = {
 		.ops = &mxcore_sched_ops,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
-		.credit_limit = MXCORE_RING_ENTRIES - 1,	/* one slot stays empty: HEAD == TAIL is "empty" */
+		/* One slot stays empty: HEAD == TAIL means "empty". */
+		.credit_limit = MXCORE_RING_ENTRIES - 1,
 		.timeout = msecs_to_jiffies(job_timeout_ms),
 		.name = "mxcore",
 		.dev = mx->drm.dev,
@@ -217,8 +221,9 @@ int mxcore_job_init(struct mxcore_dev *mx)
 	if (ret)
 		return ret;
 	/*
-	 * Finalise only when the drm_device is released, i.e. after the last file (and so the last
-	 * entity) is gone; until then run_job and the timeout handler bail out once the device is unplugged.
+	 * Finalise only when the drm_device is released, i.e. after the last file (and so the
+	 * last entity) is gone; until then run_job and the timeout handler bail out once the
+	 * device is unplugged.
 	 */
 	return drmm_add_action_or_reset(&mx->drm, mxcore_sched_fini, NULL);
 }
@@ -235,8 +240,9 @@ void mxcore_file_fini(struct mxcore_file *mf)
 	unsigned long seq;
 
 	/*
-	 * Waits (bounded) for this file's queued jobs to reach the ring, or drops them at once if the
-	 * process was killed. Jobs already on the ring run to completion with their own BO references.
+	 * Waits (bounded) for this file's queued jobs to reach the ring, or drops them at once if
+	 * the process was killed. Jobs already on the ring run to completion with their own BO
+	 * references.
 	 */
 	drm_sched_entity_destroy(&mf->entity);
 	xa_for_each(&mf->fences, seq, f)
@@ -244,15 +250,19 @@ void mxcore_file_fini(struct mxcore_file *mf)
 	xa_destroy(&mf->fences);
 }
 
-/* Drop fences of this file's jobs that finished successfully; WAIT on a missing seq reports success. */
+/*
+ * Drop fences of this file's jobs that finished successfully; WAIT on a missing seq reports
+ * success.
+ */
 static void mxcore_file_prune(struct mxcore_file *mf)
 {
 	struct dma_fence *f;
 	unsigned long seq;
 
 	xa_for_each(&mf->fences, seq, f) {
-		/* cmpxchg: a concurrent prune from another thread of this file may have taken it already */
-		if (dma_fence_is_signaled(f) && !f->error && xa_cmpxchg(&mf->fences, seq, f, NULL, 0) == f)
+		/* cmpxchg: a concurrent prune from another thread of this file may have taken it */
+		if (dma_fence_is_signaled(f) && !f->error &&
+		    xa_cmpxchg(&mf->fences, seq, f, NULL, 0) == f)
 			dma_fence_put(f);
 	}
 }
@@ -286,34 +296,37 @@ int mxcore_submit_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	struct drm_mxcore_submit *args = data;
 	struct mxcore_job *job;
 	bool sched_init = false;
-	u64 kb, seq;
+	u64 kb, a_len, b_len, c_len, seq;
 	int ret, idx;
 
 	if (args->pad || args->flags ||
 	    args->m < 1 || args->m > MXCORE_MAX_MN || args->n < 1 || args->n > MXCORE_MAX_MN ||
-	    args->k < MXCORE_MIN_K || args->k > MXCORE_MAX_K || args->k % 32)
+	    args->k < MXCORE_MIN_K || args->k > MXCORE_MAX_K || args->k % MXCORE_BLOCK_ELEMS)
 		return -EINVAL;
-	kb = args->k / 32;
+	kb = args->k / MXCORE_BLOCK_ELEMS;
+	a_len = (u64)args->m * kb * MXCORE_BLOCK_SLOT;
+	b_len = (u64)args->n * kb * MXCORE_BLOCK_SLOT;
+	c_len = (u64)args->m * args->n * sizeof(u32);
 
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	job = kzalloc_obj(*job);
 	if (!job)
 		return -ENOMEM;
 	job->mx = mx;
 	INIT_LIST_HEAD(&job->node);
 	atomic_inc(&mx->job_count);
 
-	ret = mxcore_get_operand(file, args->a_handle, args->a_offset, (u64)args->m * kb * MXCORE_BLOCK_SLOT,
-				 MXCORE_BLOCK_SLOT, &job->bo[0]);
+	ret = mxcore_get_operand(file, args->a_handle, args->a_offset, a_len, MXCORE_BLOCK_SLOT,
+				 &job->bo[0]);
 	if (!ret)
-		ret = mxcore_get_operand(file, args->b_handle, args->b_offset,
-					 (u64)args->n * kb * MXCORE_BLOCK_SLOT, MXCORE_BLOCK_SLOT, &job->bo[1]);
+		ret = mxcore_get_operand(file, args->b_handle, args->b_offset, b_len,
+					 MXCORE_BLOCK_SLOT, &job->bo[1]);
 	if (!ret)
-		ret = mxcore_get_operand(file, args->c_handle, args->c_offset, (u64)args->m * args->n * 4, 4,
+		ret = mxcore_get_operand(file, args->c_handle, args->c_offset, c_len, sizeof(u32),
 					 &job->bo[2]);
 	if (ret)
 		goto err_free;
 
-	job->hw_fence = kzalloc(sizeof(*job->hw_fence), GFP_KERNEL);
+	job->hw_fence = kzalloc_obj(*job->hw_fence);
 	if (!job->hw_fence) {
 		ret = -ENOMEM;
 		goto err_free;
@@ -336,7 +349,8 @@ int mxcore_submit_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 		goto err_unlock;
 	}
 	seq = mx->user_seq + 1;
-	ret = xa_reserve(&mf->fences, seq, GFP_KERNEL);	/* no allocation once the job is armed */
+	/* Reserve now: nothing may allocate (and fail) once the job is armed. */
+	ret = xa_reserve(&mf->fences, seq, GFP_KERNEL);
 	if (ret) {
 		drm_dev_exit(idx);
 		goto err_unlock;
