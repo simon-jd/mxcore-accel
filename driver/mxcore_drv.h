@@ -74,7 +74,7 @@ struct mxcore_dev {
 	atomic_t wd_err_calls;		/* timeout_calls when the pending hw_err was latched */
 };
 
-/* Hang window, milliseconds. The rule is the comment at the top of mxcore_reset.c. */
+/* Milliseconds: drm_sched's job timeout and the watchdog's hang window (top of mxcore_reset.c). */
 extern unsigned int job_timeout_ms;
 
 /* A job whose timeout fires while the device still makes progress gets at most this many more. */

@@ -29,7 +29,7 @@
 unsigned int job_timeout_ms = 500;
 module_param(job_timeout_ms, uint, 0444);
 MODULE_PARM_DESC(job_timeout_ms,
-		 "Hang window, ms (default 500). There are jobs on the ring, and neither COMPLETED_SEQ nor PROGRESS has changed for job_timeout_ms. The clock starts when the ring goes from empty to non-empty and restarts on every observed change of COMPLETED_SEQ or PROGRESS, and after each reset/replay. Pushing a job never restarts it");
+		 "Timeout, ms (default 500). The job at the ring head is checked when no job started or finished for this long (drm_sched), or when neither COMPLETED_SEQ nor PROGRESS changed for this long (watchdog; a push never restarts that clock). It is reset only if it neither finishes nor moves PROGRESS during a 200 ms probe");
 
 static const char *mxcore_fence_driver_name(struct dma_fence *f)
 {

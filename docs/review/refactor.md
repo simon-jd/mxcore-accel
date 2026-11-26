@@ -40,7 +40,7 @@ After this range the guest tests share the `gemm` helpers and one dispatch table
 | RR-m30 | `645885c`, `2454dd6` | small and max GEMM timing text, and the stale "~8 s" comment |
 | RR-m31 | `7eb2425` | README splits the 6,000,036 checks and the 101,283 lines (101,276 + 7) |
 | RR-m32 | `60296cb` | the replay gap is the difference of two submit-to-done times, not a replay latency |
-| RR-m33 | `53fc4c4` | `job_timeout_ms` describes the progress probe |
+| RR-m33 | `53fc4c4` | `job_timeout_ms` describes the progress probe (the fix run's watchdog commit `6165979` replaced that text with the watchdog's clock alone; the round-4 acceptance put the probe back) |
 | RR-m34 | `09dd599`, `0a002ea` | the uapi and README say completion is reported only by WAIT |
 | RR-m35 | `09dd599` | the uapi says a contiguous BO above 4 MiB fails with `-ENOMEM` |
 | RR-m37 | `bd3cdb5` | checkpatch `--strict` runs in `make host-test`. Sparse and `__le32` stay open (below) |
