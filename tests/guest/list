@@ -11,6 +11,9 @@ test_lost_irq.sh
 test_reset_while_waiting.sh
 test_stall_inflight.sh
 test_pause_at_timeout.sh
+test_hang_under_load.sh
+test_error_under_load.sh
+test_hang_after_nohang.sh
 test_reload_after_jobs.sh
 test_kill_inflight.sh
 test_stress_mixed.sh

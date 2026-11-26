@@ -87,6 +87,7 @@ static int mxcore_regs_show(struct seq_file *m, void *unused)
 	seq_printf(m, "%-16s %d\n", "extensions", atomic_read(&mx->extensions));
 	seq_printf(m, "%-16s %d\n", "timeout_calls", atomic_read(&mx->timeout_calls));
 	seq_printf(m, "%-16s %d\n", "probe_finished", atomic_read(&mx->probe_finished));
+	seq_printf(m, "%-16s %d\n", "error_resets", atomic_read(&mx->error_resets));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mxcore_regs);
@@ -157,35 +158,40 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
-		return ret;
+		goto err_wd;
 	mx->mmio = pcim_iomap_region(pdev, 0, DRIVER_NAME);
-	if (IS_ERR(mx->mmio))
-		return PTR_ERR(mx->mmio);
+	if (IS_ERR(mx->mmio)) {
+		ret = PTR_ERR(mx->mmio);
+		goto err_wd;
+	}
 
 	hwid = mx_rd(mx, MXCORE_ID);
 	if (hwid != MXCORE_ID_VALUE) {
 		dev_err(dev, "unexpected ID 0x%08x\n", hwid);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto err_wd;
 	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (ret)
-		return ret;
+		goto err_wd;
 	pci_set_master(pdev);
 
 	mx->ring = dmam_alloc_coherent(dev, MXCORE_RING_ENTRIES * sizeof(struct mxcore_desc),
 				       &mx->ring_dma, GFP_KERNEL);
-	if (!mx->ring)
-		return -ENOMEM;
+	if (!mx->ring) {
+		ret = -ENOMEM;
+		goto err_wd;
+	}
 
 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSIX);
 	if (ret < 0)
-		return ret;
+		goto err_wd;
 	irq = pci_irq_vector(pdev, 0);
 	ret = devm_request_threaded_irq(dev, irq, mxcore_irq, mxcore_irq_thread, IRQF_ONESHOT,
 					DRIVER_NAME, mx);
 	if (ret)
-		return ret;
+		goto err_wd;
 	mx->irq = irq;
 
 	mxcore_hw_start(mx);
@@ -199,7 +205,8 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = drm_dev_register(&mx->drm, 0);
 	if (ret) {
 		mxcore_job_cancel_all(mx, -ENODEV);
-		return ret;
+		synchronize_irq(mx->irq);
+		goto err_wd;
 	}
 
 	mx->debugfs = debugfs_create_dir("mxcore", NULL);
@@ -208,6 +215,14 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	drm_info(&mx->drm, "mxcore-accel v%08x backend %u, ring %u entries\n",
 		 mx_rd(mx, MXCORE_VERSION), mx_rd(mx, MXCORE_BACKEND), MXCORE_RING_ENTRIES);
 	return 0;
+
+err_wd:
+	/*
+	 * devres frees the drm device last, so sched_fini runs after the BAR is unmapped.
+	 * Cancel the watchdog first; it must not read MMIO after that.
+	 */
+	mxcore_watchdog_shutdown(mx);
+	return ret;
 }
 
 static void mxcore_remove(struct pci_dev *pdev)
@@ -220,10 +235,12 @@ static void mxcore_remove(struct pci_dev *pdev)
 	/* Stop the device and fail the jobs on the ring. */
 	mxcore_job_cancel_all(mx, -ENODEV);
 	/*
-	 * devres frees the IRQ (synchronizing the thread), the ring and the BAR mapping after
-	 * this; the scheduler is finalised when the last open file goes (drmm action,
-	 * mxcore_job_init()).
+	 * The IRQ thread may have kicked the watchdog. Wait for that kick, then cancel the
+	 * watchdog before devres drops the IRQ and the BAR. sched_fini disables it again when
+	 * the drm_device is released; that second disable is harmless.
 	 */
+	synchronize_irq(mx->irq);
+	mxcore_watchdog_shutdown(mx);
 }
 
 static const struct pci_device_id mxcore_pci_ids[] = {

@@ -797,8 +797,8 @@ static void test_pause_at_timeout(void)
         die("pause_at_timeout: finished after %.0f ms, before the 500 ms timeout plus a margin: nothing tested", dt);
     /* The pass must come from the probe, not from a timeout that never fired. */
     if (calls != 1 || probe_done != 1)
-        die("pause_at_timeout: timeout handler ran %" PRIu64 " times, took the finished-during-probe path %" PRIu64
-            " times; want 1 and 1: nothing tested", calls, probe_done);
+        die("pause_at_timeout: timeout work ran late or was cancelled (handler calls %" PRIu64
+            ", finished during probe %" PRIu64 ")", calls, probe_done);
     check_c(&cs, g.c[0].map, "pause_at_timeout");
     gemm_close(fd, &g);
     close(fd);
@@ -961,7 +961,7 @@ static void test_stress(void)
     uint64_t bos0 = reg("bos"), resets0 = reg("resets"), lost0 = reg("lost_irqs");
     unsigned seed = 12345;
     pid_t w[ST_WORKERS];
-    int kills = 0, stalls = 0, long_stalls = 0, drops = 0, delays = 0;
+    int kills = 0, stalls = 0, long_stalls = 0, long_with_job = 0, long_paired = 0, drops = 0, delays = 0;
 
     for (int i = 0; i < ST_WORKERS; i++)
         w[i] = stress_spawn(rand_r(&seed), st);
@@ -979,13 +979,41 @@ static void test_stress(void)
             kills++;
             break;
         case 1: {
-            /* 100-1300 ms: the longer ones outlast a timeout period plus the PROGRESS probe and must reset */
+            /*
+             * 100-1300 ms. A stall of ST_LONG_STALL_US or more outlasts one hang window plus the
+             * probe. Count it only when the hang rule itself is met: a job was already on the
+             * ring, and neither PROGRESS nor COMPLETED_SEQ moved. A late handler gets another
+             * 400 ms, still inside the stall. One rand_r draws the duration, as before.
+             */
             unsigned us = 100000 + rand_r(&seed) % 1200000;
+            uint64_t on_ring, progress, seq0, resets_at, resets_end;
+            int stuck = 0;
             hostctl("qom-set x-fault-stall true");
+            on_ring = reg("inflight");
+            progress = reg("PROGRESS");
+            seq0 = reg("DONE_SEQ_LO");
+            resets_at = reg("resets");
             usleep(us);
+            /* Read before releasing: a later start would move PROGRESS and hide the stall. */
+            if (us >= ST_LONG_STALL_US && on_ring &&
+                reg("PROGRESS") == progress && reg("DONE_SEQ_LO") == seq0) {
+                int w;
+
+                for (w = 0; w < 40 && reg("resets") == resets_at; w++)
+                    usleep(10000);
+                if (reg("PROGRESS") == progress && reg("DONE_SEQ_LO") == seq0)
+                    stuck = 1;
+            }
+            resets_end = reg("resets");
             hostctl("qom-set x-fault-stall false");
             stalls++;
-            long_stalls += us >= ST_LONG_STALL_US;
+            if (us >= ST_LONG_STALL_US)
+                long_stalls++;
+            if (stuck) {
+                long_with_job++;
+                if (resets_end != resets_at)
+                    long_paired++;
+            }
             break;
         }
         case 2:
@@ -1012,20 +1040,31 @@ static void test_stress(void)
             reg("ERROR_CODE"));
     uint64_t resets = reg("resets") - resets0, lost = reg("lost_irqs") - lost0;
     printf("stress: %ds, %" PRIu64 " ok, %" PRIu64 " -ETIMEDOUT, %" PRIu64 " -EIO, %" PRIu64 " abandoned; "
-           "%d kills, %d stalls (%d >= %d ms), %d irq drops, %d delay changes; resets +%" PRIu64
-           ", lost irqs +%" PRIu64 "\n",
+           "%d kills, %d stalls (%d >= %d ms, %d with a job and frozen seq/progress, %d reset before release), "
+           "%d irq drops, %d delay changes; resets +%" PRIu64 ", lost irqs +%" PRIu64 "\n",
            seconds, st->ok, st->etimedout, st->eio, st->abandoned, kills, stalls, long_stalls,
-           ST_LONG_STALL_US / 1000, drops, delays, resets, lost);
+           ST_LONG_STALL_US / 1000, long_with_job, long_paired, drops, delays, resets, lost);
     if (!st->ok)
         die("stress: no job completed");
     /* The workers wait forever: a job is finished (0) or lost (-EIO), never "not finished yet". */
     if (st->etimedout)
         die("stress: %" PRIu64 " infinite WAITs returned -ETIMEDOUT (want 0: a reset job reports -EIO)",
             st->etimedout);
-    /* The faults must actually have gone through the recovery paths, not just failed to hang anything. */
+    /*
+     * If any stall lasted >= ST_LONG_STALL_US, the run's reset count and its guilty -EIO count
+     * are both non-zero. That is one total, not a count per stall: a medium stall, a second
+     * reset inside one stall, or a job that arrived after the sample can increment resets too.
+     * Separately, each stall that already had a job on the ring and during which neither
+     * PROGRESS nor COMPLETED_SEQ changed must itself increment resets before it is released
+     * (long_paired == long_with_job). A long stall on an empty ring, or one whose registers
+     * moved, is in long_stalls only.
+     */
     if (long_stalls && (!resets || !st->eio))
         die("stress: %d stalls of >= %d ms but resets +%" PRIu64 ", %" PRIu64 " -EIO (want both > 0)",
             long_stalls, ST_LONG_STALL_US / 1000, resets, st->eio);
+    if (long_with_job != long_paired)
+        die("stress: %d stalls of >= %d ms had a job and frozen seq/progress but %d reset before release",
+            long_with_job, ST_LONG_STALL_US / 1000, long_paired);
     if (drops && !lost)
         die("stress: %d irq drop windows but no lost interrupt was recovered", drops);
 
@@ -1033,6 +1072,407 @@ static void test_stress(void)
     int fd = open_node();
     run_one(fd, "max");
     close(fd);
+}
+
+/*
+ * Another process submits a 4x4x64 job at least every 100 ms while one job is stuck. Pushes must not
+ * postpone recovery of the ring head.
+ */
+#define LOAD_PUSH_MAX 256
+#define LOAD_PUSH_US 50000 /* <= 100 ms between submits */
+
+struct load_shm {
+    uint64_t pushes;
+    int stop;
+    int go;
+    int a_status;
+    int a_ms;
+    int64_t a_done_ns;
+};
+
+static pid_t load_a, load_b, load_fin;
+
+static int load_flag(int *p)
+{
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static void load_set(int *p, int v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+static void faults_off(void)
+{
+    hostctl("qom-set x-fault-stall false");
+    hostctl("qom-set x-fault-error 0");
+    hostctl("qom-set x-fault-drop-irq false");
+}
+
+__attribute__((noreturn, format(printf, 1, 2)))
+static void load_die(const char *fmt, ...)
+{
+    va_list ap;
+
+    faults_off();
+    if (load_a > 0)
+        kill(load_a, SIGKILL);
+    if (load_b > 0)
+        kill(load_b, SIGKILL);
+    if (load_fin > 0)
+        kill(load_fin, SIGKILL);
+    if (load_a > 0)
+        waitpid(load_a, NULL, 0);
+    if (load_b > 0)
+        waitpid(load_b, NULL, 0);
+    if (load_fin > 0)
+        waitpid(load_fin, NULL, 0);
+    fprintf(stderr, "%s: FAIL: ", test_name);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    exit(1);
+}
+
+static int64_t now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+/* Guilty job: one stalled submit, then WAIT forever. Records the outcome in @sh and exits 0. */
+static void load_guilty(struct load_shm *sh, const struct mxcase *cs)
+{
+    int fd = open_node();
+    struct gemm g;
+    double t0;
+    uint64_t seq;
+    int st;
+
+    alarm(25);
+    gemm_new(fd, cs, 1, &g);
+    t0 = now_ms();
+    seq = gemm_submit(fd, &g, 0);
+    st = wait_seq(fd, seq, -1);
+    sh->a_ms = (int)(now_ms() - t0 + 0.5);
+    sh->a_done_ns = now_ns();
+    sh->a_status = st;
+    gemm_close(fd, &g);
+    close(fd);
+    exit(0);
+}
+
+/* Submit a small job every LOAD_PUSH_US until stop, then (after go) require each one bit-exact. */
+static void load_pusher(struct load_shm *sh, const struct mxcase *cs, const char *what)
+{
+    int fd = open_node();
+    struct bo a = bo_new(fd, cs->a_len);
+    struct bo b = bo_new(fd, cs->b_len);
+    struct bo *c = calloc(LOAD_PUSH_MAX, sizeof(*c));
+    uint64_t *seq = calloc(LOAD_PUSH_MAX, sizeof(*seq));
+    int n = 0;
+
+    if (!c || !seq)
+        die("malloc");
+    memcpy(a.map, cs->a, cs->a_len);
+    memcpy(b.map, cs->b, cs->b_len);
+    alarm(25);
+    while (!load_flag(&sh->stop) && n < LOAD_PUSH_MAX) {
+        c[n] = bo_new(fd, cs->c_len);
+        memset(c[n].map, 0xA5, cs->c_len);
+        seq[n] = submit(fd, &a, &b, &c[n], cs->m, cs->n, cs->k);
+        n++;
+        __atomic_store_n(&sh->pushes, (uint64_t)n, __ATOMIC_RELEASE);
+        if (load_flag(&sh->stop))
+            break;
+        usleep(LOAD_PUSH_US);
+    }
+    while (!load_flag(&sh->go))
+        usleep(1000);
+    for (int i = 0; i < n; i++) {
+        int st = wait_seq(fd, seq[i], SEC_NS(30));
+        if (st)
+            die("%s: pushed job %d status %d, want 0", what, i, st);
+        check_c(cs, c[i].map, what);
+        bo_close(fd, &c[i]);
+    }
+    bo_close(fd, &a);
+    bo_close(fd, &b);
+    free(c);
+    free(seq);
+    close(fd);
+    exit(0);
+}
+
+static struct load_shm *load_shm_new(void)
+{
+    struct load_shm *sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+
+    if (sh == MAP_FAILED)
+        die("mmap");
+    memset(sh, 0, sizeof(*sh));
+    return sh;
+}
+
+static void load_reap_pusher(pid_t p)
+{
+    int ws;
+
+    if (waitpid(p, &ws, 0) < 0)
+        load_die("waitpid pusher");
+    load_b = 0;
+    if (!WIFEXITED(ws) || WEXITSTATUS(ws))
+        load_die("pusher failed (exit %d, signal %d)", WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                 WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+}
+
+/* Wait until @p exits or @ms pass. Returns true if it exited. */
+static int load_wait_ms(pid_t p, int ms, int *status)
+{
+    int waited = 0;
+
+    while (waited < ms) {
+        int ws;
+        pid_t r = waitpid(p, &ws, WNOHANG);
+
+        if (r < 0)
+            load_die("waitpid guilty");
+        if (r == p) {
+            *status = ws;
+            return 1;
+        }
+        usleep(10000);
+        waited += 10;
+    }
+    return 0;
+}
+
+static void test_hang_under_load(void)
+{
+    struct mxcase cs;
+    struct load_shm *sh;
+    uint64_t bos0, n;
+    int ws = 0;
+
+    load_case("small", &cs);
+    if (cs.m != 4 || cs.n != 4 || cs.k != 64)
+        die("small case is %ux%ux%u, want 4x4x64", cs.m, cs.n, cs.k);
+    bos0 = reg("bos");
+    sh = load_shm_new();
+    alarm(40);
+    hostctl("qom-set x-fault-stall true");
+    load_a = fork_child();
+    if (!load_a)
+        load_guilty(sh, &cs);
+    for (int i = 0; i < 400 && reg("inflight") < 1; i++)
+        usleep(5000);
+    if (reg("inflight") < 1)
+        load_die("guilty job never reached the ring");
+    load_b = fork_child();
+    if (!load_b)
+        load_pusher(sh, &cs, "hang_under_load");
+    /* On the pre-fix driver the guilty WAIT returns only after pushes stop (~10 s). */
+    if (!load_wait_ms(load_a, 10000, &ws)) {
+        load_set(&sh->stop, 1);
+        if (waitpid(load_a, &ws, 0) < 0)
+            load_die("waitpid guilty");
+    }
+    load_a = 0;
+    load_set(&sh->stop, 1);
+    if (!WIFEXITED(ws) || WEXITSTATUS(ws))
+        load_die("guilty process failed (exit %d, signal %d)", WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                 WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+    n = __atomic_load_n(&sh->pushes, __ATOMIC_ACQUIRE);
+    if (sh->a_status != -EIO)
+        load_die("guilty status %d, want %d", sh->a_status, -EIO);
+    printf("hang_under_load: guilty -EIO after %d ms, %" PRIu64 " jobs pushed meanwhile\n", sh->a_ms, n);
+    fflush(stdout);
+    faults_off();
+    load_set(&sh->go, 1);
+    load_reap_pusher(load_b);
+    if (sh->a_ms > 2000 || n < 3)
+        load_die("want <= 2000 ms and >= 3 pushes, got %d ms and %" PRIu64, sh->a_ms, n);
+    expect_quiescent("hang_under_load", bos0);
+}
+
+static void test_error_under_load(void)
+{
+    struct mxcase cs;
+    struct load_shm *sh;
+    uint64_t bos0, err0, n, k;
+    int64_t t_release;
+    int ms, ws = 0;
+
+    load_case("small", &cs);
+    bos0 = reg("bos");
+    err0 = reg("error_resets");
+    sh = load_shm_new();
+    alarm(30);
+    hostctl("qom-set x-fault-stall true");
+    load_a = fork_child();
+    if (!load_a)
+        load_guilty(sh, &cs);
+    for (int i = 0; i < 400 && reg("inflight") < 1; i++)
+        usleep(5000);
+    if (reg("inflight") < 1)
+        load_die("guilty job never reached the ring");
+    load_b = fork_child();
+    if (!load_b)
+        load_pusher(sh, &cs, "error_under_load");
+    for (int i = 0; i < 80 && __atomic_load_n(&sh->pushes, __ATOMIC_ACQUIRE) < 2; i++)
+        usleep(5000);
+    n = __atomic_load_n(&sh->pushes, __ATOMIC_ACQUIRE);
+    if (n < 1)
+        load_die("no job pushed before the device error");
+    /* Arm before release: the next descriptor that starts fails, and the stall is still held. */
+    hostctl("qom-set x-fault-error 5");
+    t_release = now_ns();
+    hostctl("qom-set x-fault-stall false");
+    if (waitpid(load_a, &ws, 0) < 0 || !WIFEXITED(ws) || WEXITSTATUS(ws))
+        load_die("guilty process failed (exit %d, signal %d)", WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                 WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+    load_a = 0;
+    load_set(&sh->stop, 1);
+    n = __atomic_load_n(&sh->pushes, __ATOMIC_ACQUIRE);
+    k = reg("error_resets") - err0;
+    if (sh->a_status != -EIO)
+        load_die("guilty status %d, want %d", sh->a_status, -EIO);
+    if (sh->a_done_ns < t_release)
+        load_die("guilty job finished before the stall was released");
+    ms = (int)((sh->a_done_ns - t_release) / 1000000);
+    printf("error_under_load: guilty -EIO after %d ms, %" PRIu64 " jobs pushed meanwhile, error resets +%" PRIu64 "\n",
+           ms, n, k);
+    fflush(stdout);
+    faults_off();
+    load_set(&sh->go, 1);
+    load_reap_pusher(load_b);
+    if (ms >= 500 || n < 1 || k != 1)
+        load_die("want < 500 ms, >= 1 push, error resets +1; got %d ms, %" PRIu64 " pushes, +%" PRIu64, ms, n, k);
+    expect_quiescent("error_under_load", bos0);
+}
+
+/*
+ * The head job finishes with its completion IRQ dropped, so the timeout handler takes the
+ * already-finished path, while a second job is already on the ring. That second job is then
+ * stalled and another process keeps submitting. Recovery must still be the hang window measured
+ * from the dropped completion, not from the last push.
+ */
+static void load_dropped(const struct mxcase *cs)
+{
+    int fd = open_node();
+    struct gemm g;
+    uint64_t seq;
+    int st;
+
+    alarm(25);
+    gemm_new(fd, cs, 1, &g);
+    seq = gemm_submit(fd, &g, 0);
+    st = wait_seq(fd, seq, SEC_NS(5));
+    if (st)
+        die("dropped-irq job: status %d, want 0", st);
+    check_c(cs, g.c[0].map, "hang_after_nohang dropped");
+    gemm_close(fd, &g);
+    close(fd);
+    exit(0);
+}
+
+static void test_hang_after_nohang(void)
+{
+    struct mxcase cs;
+    struct load_shm *sh;
+    uint64_t bos0, lost0, calls0, seq0, resets0, base, n;
+    double t_submit;
+    int ws = 0, i, fws = 0;
+
+    load_case("small", &cs);
+    bos0 = reg("bos");
+    lost0 = reg("lost_irqs");
+    calls0 = reg("timeout_calls");
+    seq0 = reg("DONE_SEQ_LO");
+    resets0 = reg("resets");
+    sh = load_shm_new();
+    alarm(40);
+    hostctl("qom-set x-fault-drop-irq true");
+    t_submit = now_ms();
+    load_fin = fork_child();
+    if (!load_fin)
+        load_dropped(&cs);
+    /*
+     * Wait until the device has completed the job and the watchdog has had a sample
+     * (at most job_timeout_ms/4, 125 ms) in which to see COMPLETED_SEQ. The handler
+     * is one period after run_job, so this stays before it on the pre-fix driver too.
+     */
+    for (i = 0; i < 80; i++) {
+        if (reg("timeout_calls") != calls0)
+            load_die("timeout handler ran before the stalled job was queued");
+        if (reg("DONE_SEQ_LO") != seq0 && now_ms() - t_submit >= 160)
+            break;
+        usleep(5000);
+    }
+    if (reg("DONE_SEQ_LO") == seq0 || reg("timeout_calls") != calls0)
+        load_die("dropped completion was not observed before the timeout handler");
+    hostctl("qom-set x-fault-drop-irq false");
+    base = reg("inflight");
+    if (base < 1)
+        load_die("dropped-irq job left the ring before the stall");
+    hostctl("qom-set x-fault-stall true");
+    load_a = fork_child();
+    if (!load_a)
+        load_guilty(sh, &cs);
+    for (i = 0; i < 80; i++) {
+        if (reg("timeout_calls") != calls0)
+            load_die("timeout handler ran before both jobs were on the ring");
+        if (reg("inflight") >= base + 1)
+            break;
+        usleep(5000);
+    }
+    if (reg("inflight") < base + 1)
+        load_die("stalled job was not queued behind the dropped-irq job");
+    /* The already-finished no-hang retires the first job. Only then do pushes start. */
+    for (i = 0; i < 400; i++) {
+        if (reg("lost_irqs") >= lost0 + 1)
+            break;
+        if (reg("resets") != resets0)
+            load_die("reset before the lost-interrupt no-hang");
+        usleep(5000);
+    }
+    if (reg("lost_irqs") < lost0 + 1)
+        load_die("dropped IRQ was not recovered as a lost interrupt");
+    load_b = fork_child();
+    if (!load_b)
+        load_pusher(sh, &cs, "hang_after_nohang");
+    if (!load_wait_ms(load_a, 10000, &ws)) {
+        load_set(&sh->stop, 1);
+        if (waitpid(load_a, &ws, 0) < 0)
+            load_die("waitpid guilty");
+    }
+    load_a = 0;
+    load_set(&sh->stop, 1);
+    if (!WIFEXITED(ws) || WEXITSTATUS(ws))
+        load_die("guilty process failed (exit %d, signal %d)", WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+                 WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+    n = __atomic_load_n(&sh->pushes, __ATOMIC_ACQUIRE);
+    if (sh->a_status != -EIO)
+        load_die("guilty status %d, want %d", sh->a_status, -EIO);
+    printf("hang_after_nohang: guilty -EIO after %d ms, %" PRIu64 " jobs pushed meanwhile\n", sh->a_ms, n);
+    fflush(stdout);
+    faults_off();
+    load_set(&sh->go, 1);
+    load_reap_pusher(load_b);
+    if (waitpid(load_fin, &fws, 0) < 0)
+        load_die("waitpid dropped-irq job");
+    load_fin = 0;
+    if (!WIFEXITED(fws) || WEXITSTATUS(fws))
+        load_die("dropped-irq job failed (exit %d, signal %d)", WIFEXITED(fws) ? WEXITSTATUS(fws) : -1,
+                 WIFSIGNALED(fws) ? WTERMSIG(fws) : 0);
+    if (sh->a_ms > 2000 || n < 3)
+        load_die("want <= 2000 ms and >= 3 pushes, got %d ms and %" PRIu64, sh->a_ms, n);
+    if (reg("lost_irqs") < lost0 + 1)
+        load_die("lost_irqs did not record the dropped completion");
+    expect_quiescent("hang_after_nohang", bos0);
 }
 
 /* ---- dispatch ---- */
@@ -1065,6 +1505,12 @@ static const struct test {
       "a started job stalls -> reset about one timeout period after PROGRESS stops, not two" },
     { "pause_at_timeout", 0, test_pause_at_timeout,
       "device pauses 600 ms (timeout 500) then finishes -> no reset, bit-exact" },
+    { "hang_under_load", 0, test_hang_under_load,
+      "stalled head, another process submits: guilty -EIO within 2 s, pushes bit-exact" },
+    { "error_under_load", 0, test_error_under_load,
+      "device error while another process submits: -EIO via the error path, pushes bit-exact" },
+    { "hang_after_nohang", 0, test_hang_after_nohang,
+      "lost-interrupt no-hang, then a stalled head while another process submits: -EIO within 2 s" },
     { "kill_inflight", 0, test_kill_inflight,
       "SIGKILL a process with 8 jobs on the ring; others unaffected, all freed" },
     { "stress", 1, test_stress,

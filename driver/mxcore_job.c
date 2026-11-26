@@ -26,10 +26,10 @@
 
 #include "mxcore_drv.h"
 
-static unsigned int job_timeout_ms = 500;
+unsigned int job_timeout_ms = 500;
 module_param(job_timeout_ms, uint, 0444);
 MODULE_PARM_DESC(job_timeout_ms,
-		 "Check a job that runs longer than this; reset only if it neither finished nor made progress (default 500)");
+		 "Hang window, ms (default 500). There are jobs on the ring, and neither COMPLETED_SEQ nor PROGRESS has changed for job_timeout_ms. The clock starts when the ring goes from empty to non-empty and restarts on every observed change of COMPLETED_SEQ or PROGRESS, and after each reset/replay. Pushing a job never restarts it");
 
 static const char *mxcore_fence_driver_name(struct dma_fence *f)
 {
@@ -148,9 +148,31 @@ void mxcore_job_irq(struct mxcore_dev *mx, u32 st)
 {
 	mxcore_retire_done(mx);		/* on ERROR too: whatever finished before it */
 	if (st & MXCORE_IRQ_ERROR) {
-		/* The device has halted; the scheduler's timeout handler resets it right away. */
-		WRITE_ONCE(mx->hw_err, mx_rd(mx, MXCORE_ERROR_CODE) ?: U32_MAX);
+		u32 code = mx_rd(mx, MXCORE_ERROR_CODE) ?: U32_MAX;
+
+		/*
+		 * Snapshot timeout_calls before publishing hw_err. The watchdog
+		 * treats the error as still pending while that snapshot matches,
+		 * i.e. while mxcore_timedout_job has not entered since the latch.
+		 * A later run_job may postpone drm_sched's timer; the kick makes
+		 * the watchdog request the fault again. work_tdr cannot run twice
+		 * at once, so if the handler took a count in this window, record
+		 * that count: a handler that already missed hw_err is not one that
+		 * has run for this error.
+		 */
+		if (!READ_ONCE(mx->hw_err)) {
+			int calls = atomic_read(&mx->timeout_calls);
+
+			atomic_set(&mx->wd_err_calls, calls);
+			smp_wmb(); /* pairs with the watchdog: snapshot before hw_err */
+			WRITE_ONCE(mx->hw_err, code);
+			if (atomic_read(&mx->timeout_calls) != calls)
+				atomic_set(&mx->wd_err_calls, atomic_read(&mx->timeout_calls));
+		} else {
+			WRITE_ONCE(mx->hw_err, code);
+		}
 		drm_sched_fault(&mx->sched);
+		mxcore_watchdog_kick(mx);
 	}
 }
 
@@ -158,6 +180,7 @@ static struct dma_fence *mxcore_run_job(struct drm_sched_job *sched_job)
 {
 	struct mxcore_job *job = to_mxcore_job(sched_job);
 	struct mxcore_dev *mx = job->mx;
+	bool first;
 	int idx;
 
 	if (!drm_dev_enter(&mx->drm, &idx))
@@ -171,11 +194,14 @@ static struct dma_fence *mxcore_run_job(struct drm_sched_job *sched_job)
 	job->desc.seq = cpu_to_le64(mx->hw_seq);
 
 	spin_lock_irq(&mx->job_lock);
+	first = !mx->inflight_cnt;
 	list_add_tail(&job->node, &mx->inflight);
 	mx->inflight_cnt++;
 	spin_unlock_irq(&mx->job_lock);
 
 	mxcore_ring_push(mx, job);
+	/* The first job on the ring starts the hang clock; a later push never does. */
+	mxcore_watchdog_note_push(mx, first);
 	mutex_unlock(&mx->ring_lock);
 	drm_dev_exit(idx);
 
@@ -199,6 +225,8 @@ static void mxcore_sched_fini(struct drm_device *drm, void *arg)
 {
 	struct mxcore_dev *mx = to_mxcore(drm);
 
+	/* Before drm_sched_fini: the watchdog calls into the scheduler. */
+	mxcore_watchdog_shutdown(mx);
 	drm_sched_fini(&mx->sched);
 	/*
 	 * Jobs of a killed process that were still queued in its entity are freed later, from
@@ -225,6 +253,7 @@ int mxcore_job_init(struct mxcore_dev *mx)
 	mutex_init(&mx->ring_lock);
 	spin_lock_init(&mx->job_lock);
 	INIT_LIST_HEAD(&mx->inflight);
+	mxcore_watchdog_init(mx);
 	mx->fence_context = dma_fence_context_alloc(1);
 	mx->scheds[0] = &mx->sched;
 
