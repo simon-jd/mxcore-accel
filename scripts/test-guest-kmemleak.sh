@@ -14,8 +14,10 @@ run() {   # run <want pass|fail> <name> <kmemleak path>
     if [ "$got" = "$1" ]; then echo "ok   $2"; else echo "FAIL $2: want $1, got $got"; fail=1; fi
 }
 : > "$T/kmemleak"
+printf 'unreferenced object 0xffff888001234000 (size 64):\n  comm "mxgemm_test", pid 77, jiffies 4294937296\n  backtrace:\n    kmalloc_trace+0x1/0x2\n    mxcore_gem_create+0x10/0x20 [mxcore]\n' > "$T/leak"
 run fail missing "$T/no-such-file"
 run pass clean   "$T/kmemleak"
+run fail leak    "$T/leak"
 # No guest test may test for kmemleak itself and skip the check when it is absent.
 for f in tests/guest/*.sh; do
     [ "$f" = "$lib" ] && continue
