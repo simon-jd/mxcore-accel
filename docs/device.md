@@ -87,9 +87,17 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
   256×256×4096 GEMM therefore takes about 17 ms of virtual time, and the guest always sees completion as
   asynchronous. With the RTL backend, completion comes at the later of that time and the moment the worker
   thread finishes.
-- **Completion.** The device DMA-writes C; a failed write gives error 2. It then advances HEAD modulo RING_SIZE,
-  sets COMPLETED_SEQ to the descriptor's `seq`, sets IRQ_STATUS.DONE, and fires MSI-X vector 0 if IRQ_MASK.DONE
-  is set and `x-fault-drop-irq` is off. After that it schedules the BH for the next descriptor.
+- **Completion.** When the modelled time has elapsed, the timer schedules a completion bottom half, which runs at
+  the same virtual time. The BH DMA-writes C; a failed write gives error 2. It then advances HEAD modulo
+  RING_SIZE, sets COMPLETED_SEQ to the descriptor's `seq`, sets IRQ_STATUS.DONE, and fires MSI-X vector 0 if
+  IRQ_MASK.DONE is set and `x-fault-drop-irq` is off. After that it schedules the BH for the next descriptor.
+- **DMA into the device's own BARs.** The device does all its DMA (descriptor, A, B, C) from bottom halves
+  created with `qemu_bh_new_guarded`, so QEMU's memory re-entrancy guard is engaged. If an address falls in the
+  device's own BAR0 or BAR2, the memory core refuses the access (QEMU prints a "Blocked re-entrant IO on
+  MemoryRegion" warning, once per process), and the device reports error 2. A C range that points at CTRL
+  therefore cannot reset the device. The completion BH takes ownership of the C buffer before the write. If the
+  write reaches anything that resets the device, the BH leaves HEAD, COMPLETED_SEQ and IRQ_STATUS as the reset
+  set them.
 - **Errors.** On an error the device drops the in-flight work, sets ERROR_CODE, STATUS.ERROR and IRQ_STATUS.ERROR
   (with an MSI-X if IRQ_MASK.ERROR is set), and halts. HEAD stays on the failing descriptor and C is not written.
   Only CTRL.RESET or a device reset clears the error.
@@ -99,7 +107,7 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
   HEAD ≠ TAIL.
 - **`x-fault-stall`.** While set, no new descriptor starts. A descriptor already in flight finishes computing,
   but its completion (the C write, HEAD, SEQ and IRQ) is held. Clearing the hook releases a held completion at
-  once, or else restarts processing.
+  once (it schedules the completion BH; the virtual clock does not have to move), or else restarts processing.
 - **CTRL.RESET** cancels in-flight work, including a held completion, so C is never written. It clears HEAD,
   TAIL, ERROR_CODE, STATUS.ERROR and IRQ_STATUS. It keeps RING_BASE, RING_SIZE, IRQ_MASK, COMPLETED_SEQ and the
   ENABLE bit written in the same access. RESET reads back as 0.

@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mxcore-dev <dev@localhost>
+Date: Wed, 25 Nov 2026 19:36:40 -0800
+Subject: [PATCH] mxcore-accel: complete descriptors from a guarded bottom half
+
+mx_finish wrote C from the virtual-clock timer and from the
+x-fault-stall setter. Neither engages the device's mem_reentrancy_guard,
+so a C range in the device's own BAR0 was dispatched to mx_write. A C
+word with bit 1 set that lands on CTRL ran mx_soft_reset, which freed
+s->cbuf while flatview_write_continue was still reading it
+(use-after-free), and mx_finish then set HEAD, COMPLETED_SEQ and DONE
+right after the reset.
+
+The timer and the setter now only schedule complete_bh, created with
+qemu_bh_new_guarded like bh and done_bh. A C write into the device's
+own BARs is refused by the memory core (MEMTX_ACCESS_ERROR) and
+reported as error 2, as mx_start already does for the descriptor and
+A/B reads. mx_finish also takes the C buffer before the write and
+returns without touching HEAD, COMPLETED_SEQ or IRQ_STATUS if the
+generation moved during it. mx_drop_work cancels a scheduled
+complete_bh. "held" becomes "due" (modelled time elapsed); x-fault-stall
+keeps a due completion until it is cleared.
+
+The completion still happens at the virtual time the timer fires: the
+BH runs before the next qtest command, which fault_hooks checks.
+---
+ hw/misc/mxcore_accel.c |   52 +++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 38 insertions(+), 14 deletions(-)
+
+diff --git a/hw/misc/mxcore_accel.c b/hw/misc/mxcore_accel.c
+index a7ea73d..042492d 100644
+--- a/hw/misc/mxcore_accel.c
++++ b/hw/misc/mxcore_accel.c
+@@ -55,8 +55,9 @@ typedef struct MxWork {
+ struct MxcoreState {
+     PCIDevice pdev;
+     MemoryRegion mmio;
+-    QEMUBH *bh;
+-    QEMUTimer *timer;
++    QEMUBH *bh;                 /* starts the descriptor at HEAD */
++    QEMUTimer *timer;           /* modelled execution time */
++    QEMUBH *complete_bh;        /* completes the descriptor in flight */
+ 
+     char *backend_name;
+     char *rtl_lib;
+@@ -91,7 +92,7 @@ struct MxcoreState {
+ 
+     /* the descriptor in execution */
+     bool busy;
+-    bool held;                  /* finished computing, completion held by x-fault-stall */
++    bool due;                   /* modelled time elapsed: complete_bh completes it unless stalled */
+     uint32_t *cbuf;
+     size_t cbytes;
+     uint64_t c_addr;
+@@ -137,11 +138,12 @@ static void mx_drop_work(MxcoreState *s)
+         qemu_mutex_unlock(&s->lock);
+     }
+     timer_del(s->timer);
++    qemu_bh_cancel(s->complete_bh);
+     g_free(s->cbuf);
+     s->cbuf = NULL;
+     s->cbytes = 0;
+     s->busy = false;
+-    s->held = false;
++    s->due = false;
+ }
+ 
+ static void mx_set_error(MxcoreState *s, uint32_t code)
+@@ -258,7 +260,7 @@ static void mx_compute(MxWork *w)
+     }
+ }
+ 
+-/* w has been computed (BQL held): start the modelled execution time, then mx_finish writes C. */
++/* w has been computed (BQL held): start the modelled execution time; then complete_bh writes C. */
+ static void mx_computed(MxcoreState *s, MxWork *w)
+ {
+     if (w->gen != qatomic_read(&s->gen)) {
+@@ -319,9 +321,23 @@ static void mx_done_bh(void *opaque)
+     }
+ }
+ 
++/* Write C, then advance HEAD, set COMPLETED_SEQ and raise DONE. Called from complete_bh only. */
+ static void mx_finish(MxcoreState *s)
+ {
+-    if (pci_dma_write(&s->pdev, s->c_addr, s->cbuf, s->cbytes) != MEMTX_OK) {
++    /*
++     * The write runs in a guarded BH, so if C overlaps this device's own registers the memory
++     * core refuses the access (error 2) instead of re-entering mx_write. In case the write
++     * reaches something else that drops our work, take the buffer first so it stays valid,
++     * and leave the state alone afterwards if the generation moved.
++     */
++    g_autofree uint32_t *c = g_steal_pointer(&s->cbuf);
++    uint64_t gen = qatomic_read(&s->gen);
++    MemTxResult res = pci_dma_write(&s->pdev, s->c_addr, c, s->cbytes);
++
++    if (qatomic_read(&s->gen) != gen) {
++        return;
++    }
++    if (res != MEMTX_OK) {
+         mx_set_error(s, ERR_DMA);
+         return;
+     }
+@@ -337,6 +353,7 @@ static void mx_finish(MxcoreState *s)
+     qemu_bh_schedule(s->bh);
+ }
+ 
++/* The modelled execution time has elapsed: complete in complete_bh. */
+ static void mx_timer_cb(void *opaque)
+ {
+     MxcoreState *s = opaque;
+@@ -344,8 +361,16 @@ static void mx_timer_cb(void *opaque)
+     if (!s->busy) {
+         return;
+     }
+-    if (s->fault_stall) {
+-        s->held = true;
++    s->due = true;
++    qemu_bh_schedule(s->complete_bh);
++}
++
++/* Guarded by mem_reentrancy_guard, like bh and done_bh. x-fault-stall holds the completion. */
++static void mx_complete_bh(void *opaque)
++{
++    MxcoreState *s = opaque;
++
++    if (!s->busy || !s->due || s->fault_stall) {
+         return;
+     }
+     mx_finish(s);
+@@ -482,12 +507,8 @@ static void mx_set_stall(Object *obj, bool v, Error **errp)
+ 
+     s->fault_stall = v;
+     if (!v && s->bh) {
+-        if (s->held) {
+-            s->held = false;
+-            mx_finish(s);
+-        } else {
+-            qemu_bh_schedule(s->bh);
+-        }
++        /* release a held completion (it schedules bh when done), or restart processing */
++        qemu_bh_schedule(s->due ? s->complete_bh : s->bh);
+     }
+ }
+ 
+@@ -563,6 +584,7 @@ static void mx_realize(PCIDevice *pdev, Error **errp)
+ 
+     s->bh = qemu_bh_new_guarded(mx_bh, s, &DEVICE(pdev)->mem_reentrancy_guard);
+     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mx_timer_cb, s);
++    s->complete_bh = qemu_bh_new_guarded(mx_complete_bh, s, &DEVICE(pdev)->mem_reentrancy_guard);
+     if (s->backend.threaded) {
+         qemu_mutex_init(&s->lock);
+         qemu_cond_init(&s->cond);
+@@ -599,6 +621,8 @@ static void mx_exit(PCIDevice *pdev)
+         s->rtl_module = NULL;
+     }
+     timer_free(s->timer);
++    qemu_bh_delete(s->complete_bh);
++    s->complete_bh = NULL;
+     qemu_bh_delete(s->bh);
+     s->bh = NULL;
+     msix_vector_unuse(pdev, 0);
