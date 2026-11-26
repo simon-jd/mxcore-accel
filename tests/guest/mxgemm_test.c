@@ -1475,6 +1475,290 @@ static void test_hang_after_nohang(void)
     expect_quiescent("hang_after_nohang", bos0);
 }
 
+/* ---- shared BO, uapi negatives, extreme values ---- */
+
+static int ioctl_rc(int fd, unsigned long req, void *p)
+{
+    return ioctl(fd, req, p) ? -errno : 0;
+}
+
+static void want_errno(const char *what, int got, int want)
+{
+    if (got != want)
+        die("%s: got %d (%s), want %d", what, got, strerror(got < 0 ? -got : got), want);
+}
+
+/* One BO, A/B/C at distinct non-zero aligned offsets. Two jobs share it while both are on the ring. */
+struct op_off {
+    uint64_t a, b, c;
+};
+
+static uint64_t layout_job(uint64_t base, const struct mxcase *cs, struct op_off *o)
+{
+    if (!base || (base & 31))
+        die("layout base %" PRIu64 " is not a non-zero 32-byte offset", base);
+    o->a = base;
+    o->b = (base + cs->a_len + 31) & ~(uint64_t)31;
+    o->c = (o->b + cs->b_len + 3) & ~(uint64_t)3;
+    if (!o->a || !o->b || !o->c || o->a == o->b || o->b == o->c)
+        die("A, B and C offsets are not distinct and non-zero");
+    if ((o->a | o->b) & 31 || (o->c & 3))
+        die("a/b offset not 32-byte aligned or c offset not 4-byte aligned");
+    return (o->c + cs->c_len + 31) & ~(uint64_t)31;
+}
+
+static uint64_t submit_off(int fd, uint32_t handle, const struct op_off *o, const struct mxcase *cs)
+{
+    struct drm_mxcore_submit s = {
+        .a_handle = handle, .b_handle = handle, .c_handle = handle,
+        .a_offset = o->a, .b_offset = o->b, .c_offset = o->c,
+        .m = cs->m, .n = cs->n, .k = cs->k,
+    };
+    int r = submit_raw(fd, &s);
+    if (r)
+        die("SUBMIT offsets a=%" PRIu64 " b=%" PRIu64 " c=%" PRIu64 ": %s", o->a, o->b, o->c, strerror(-r));
+    if (!s.seq)
+        die("SUBMIT returned seq 0");
+    return s.seq;
+}
+
+static void test_shared_bo_offsets(void)
+{
+    struct mxcase cs;
+    struct op_off o[2];
+    uint64_t seq[2], next, inf;
+    int fd, j;
+    size_t bo_size;
+
+    load_case("small", &cs);
+    next = layout_job(32, &cs, &o[0]);
+    next = layout_job(next, &cs, &o[1]);
+    if (o[0].a == o[1].a || o[0].b == o[1].b || o[0].c == o[1].c)
+        die("the two jobs do not use different offsets");
+    bo_size = (size_t)((o[1].c + cs.c_len + 4095) & ~(uint64_t)4095);
+
+    fd = open_node();
+    struct bo bo = bo_new(fd, bo_size);
+    for (j = 0; j < 2; j++) {
+        memcpy((uint8_t *)bo.map + o[j].a, cs.a, cs.a_len);
+        memcpy((uint8_t *)bo.map + o[j].b, cs.b, cs.b_len);
+        memset((uint8_t *)bo.map + o[j].c, 0xA5, cs.c_len);
+    }
+    /*
+     * Hold the device so both jobs are on the ring together. The hang window is 500 ms and
+     * starts when the first job is pushed; leave the stall before that.
+     */
+    hostctl("qom-set x-fault-stall true");
+    for (j = 0; j < 2; j++)
+        seq[j] = submit_off(fd, bo.handle, &o[j], &cs);
+    inf = reg_wait("inflight", 2, 200);
+    if (inf < 2) {
+        hostctl("qom-set x-fault-stall false");
+        die("the two jobs were not in flight together (inflight %" PRIu64 ")", reg("inflight"));
+    }
+    hostctl("qom-set x-fault-stall false");
+    for (j = 0; j < 2; j++) {
+        int st = wait_seq(fd, seq[j], SEC_NS(5));
+        if (st)
+            die("shared job %d: wait status %d", j, st);
+        check_c(&cs, (uint32_t *)((uint8_t *)bo.map + o[j].c), "shared_bo_offsets");
+    }
+    bo_close(fd, &bo);
+    close(fd);
+    printf("%s: bit-exact, 2 submits with non-zero offsets\n", test_name);
+}
+
+static void test_uapi_negatives(void)
+{
+    int fd = open_node();
+    struct bo a = bo_new(fd, 4096), b = bo_new(fd, 4096), c = bo_new(fd, 4096);
+    const struct drm_mxcore_submit good = {
+        .a_handle = a.handle, .b_handle = b.handle, .c_handle = c.handle, .m = 4, .n = 4, .k = 64,
+    };
+    int n = 0;
+
+    /* bad b_handle: unknown handle is -ENOENT (include/uapi/drm/mxcore_accel.h:54) */
+    {
+        struct drm_mxcore_submit s = good;
+        s.b_handle = 9999;
+        want_errno("bad b_handle", submit_raw(fd, &s), -ENOENT);
+        n++;
+    }
+    /* MMAP_OFFSET bad handle: unknown handle is -ENOENT (include/uapi/drm/mxcore_accel.h:42) */
+    {
+        struct drm_mxcore_bo_mmap_offset mo = { .handle = 9999 };
+        want_errno("MMAP_OFFSET bad handle", ioctl_rc(fd, DRM_IOCTL_MXCORE_BO_MMAP_OFFSET, &mo), -ENOENT);
+        n++;
+    }
+    /* misaligned b_offset: a/b offsets are 32-byte aligned, else -EINVAL (include/uapi/drm/mxcore_accel.h:54) */
+    {
+        struct drm_mxcore_submit s = good;
+        s.b_offset = 16;
+        want_errno("misaligned b_offset", submit_raw(fd, &s), -EINVAL);
+        n++;
+    }
+    /* past-end b_offset: the operand must lie inside its buffer, else -EINVAL (include/uapi/drm/mxcore_accel.h:54) */
+    {
+        struct drm_mxcore_submit s = good;
+        s.b_offset = 1ULL << 32;
+        want_errno("past-end b_offset", submit_raw(fd, &s), -EINVAL);
+        n++;
+    }
+    /* a offset overflow: the operand must lie inside its buffer, else -EINVAL (include/uapi/drm/mxcore_accel.h:54) */
+    {
+        struct drm_mxcore_submit s = good;
+        s.a_offset = UINT64_MAX - 31;
+        want_errno("a offset overflow", submit_raw(fd, &s), -EINVAL);
+        n++;
+    }
+    /* c offset overflow: the operand must lie inside its buffer, else -EINVAL (include/uapi/drm/mxcore_accel.h:54) */
+    {
+        struct drm_mxcore_submit s = good;
+        s.c_offset = UINT64_MAX - 3;
+        want_errno("c offset overflow", submit_raw(fd, &s), -EINVAL);
+        n++;
+    }
+    /* BO_CREATE of 64 MiB + 1: a size above 64 MiB is -EINVAL (include/uapi/drm/mxcore_accel.h:31) */
+    {
+        struct drm_mxcore_bo_create cr = { .size = (64ULL << 20) + 1 };
+        want_errno("BO_CREATE 64 MiB + 1", ioctl_rc(fd, DRM_IOCTL_MXCORE_BO_CREATE, &cr), -EINVAL);
+        n++;
+    }
+    /* BO_CREATE pad != 0 is -EINVAL (include/uapi/drm/mxcore_accel.h:31) */
+    {
+        struct drm_mxcore_bo_create cr = { .size = 4096, .pad = 1 };
+        want_errno("BO_CREATE pad", ioctl_rc(fd, DRM_IOCTL_MXCORE_BO_CREATE, &cr), -EINVAL);
+        n++;
+    }
+    /* MMAP_OFFSET pad != 0 is -EINVAL (include/uapi/drm/mxcore_accel.h:43) */
+    {
+        struct drm_mxcore_bo_mmap_offset mo = { .handle = a.handle, .pad = 1 };
+        want_errno("MMAP_OFFSET pad", ioctl_rc(fd, DRM_IOCTL_MXCORE_BO_MMAP_OFFSET, &mo), -EINVAL);
+        n++;
+    }
+    /* WAIT seq 0, which is never handed out, is -EINVAL (include/uapi/drm/mxcore_accel.h:81) */
+    {
+        struct drm_mxcore_wait w = { .seq = 0, .timeout_ns = 0 };
+        want_errno("WAIT seq 0", ioctl_rc(fd, DRM_IOCTL_MXCORE_WAIT, &w), -EINVAL);
+        n++;
+    }
+    /*
+     * WAIT pad != 0 is -EINVAL (include/uapi/drm/mxcore_accel.h:81). The seq was handed out, so a
+     * missing pad check would return success instead of -EINVAL.
+     */
+    {
+        struct drm_mxcore_submit s = good;
+        struct drm_mxcore_wait w;
+        int r = submit_raw(fd, &s);
+        if (r)
+            die("setup submit: %s", strerror(-r));
+        if (wait_seq(fd, s.seq, SEC_NS(5)))
+            die("setup wait");
+        w = (struct drm_mxcore_wait){ .seq = s.seq, .timeout_ns = 0, .pad = 1 };
+        want_errno("WAIT pad", ioctl_rc(fd, DRM_IOCTL_MXCORE_WAIT, &w), -EINVAL);
+        n++;
+    }
+
+    /* Valid minimum shape k=32, m=1, n=1, bit-exact against the host reference. */
+    {
+        struct mxcase cs;
+        struct gemm g;
+        uint64_t seq;
+        int st;
+        load_case("min1", &cs);
+        if (cs.m != 1 || cs.n != 1 || cs.k != 32)
+            die("min1 is %ux%ux%u, want 1x1x32", cs.m, cs.n, cs.k);
+        gemm_new(fd, &cs, 1, &g);
+        seq = gemm_submit(fd, &g, 0);
+        st = wait_seq(fd, seq, SEC_NS(5));
+        if (st)
+            die("minimum shape: wait status %d", st);
+        check_c(&cs, g.c[0].map, "minimum shape");
+        gemm_close(fd, &g);
+    }
+
+    bo_close(fd, &a);
+    bo_close(fd, &b);
+    bo_close(fd, &c);
+    close(fd);
+    printf("%s: %d negative cases ok, minimum shape ok\n", test_name, n);
+}
+
+static void count_expected(const struct mxcase *cs, unsigned *nan, unsigned *inf, unsigned *sub,
+                           unsigned *negzero)
+{
+    size_t i, n = (size_t)cs->m * cs->n;
+    *nan = *inf = *sub = *negzero = 0;
+    for (i = 0; i < n; i++) {
+        uint32_t w = cs->c[i];
+        uint32_t exp = (w >> 23) & 0xFF;
+        uint32_t frac = w & 0x7FFFFF;
+        if (exp == 0xFF && frac)
+            (*nan)++;
+        else if (w == 0x7F800000u || w == 0xFF800000u)
+            (*inf)++;
+        else if (exp == 0 && frac)
+            (*sub)++;
+        /* +0 is 0x00000000. Only the negative-zero encoding counts. */
+        if (w == 0x80000000u)
+            (*negzero)++;
+    }
+}
+
+/* e is the MXZ0 trailer the host generator appended after C. Absent trailer fails the test. */
+static uint32_t read_zero_from_negzero(const char *name, const struct mxcase *cs)
+{
+    char path[256], mag[4];
+    long payload;
+    uint32_t e = 0;
+    FILE *f;
+
+    snprintf(path, sizeof(path), "/tests/cases/%s.bin", name);
+    f = fopen(path, "rb");
+    if (!f)
+        die("open %s: %s", path, strerror(errno));
+    payload = 16 + (long)cs->a_len + (long)cs->b_len + (long)cs->c_len;
+    if (fseek(f, 0, SEEK_END) || ftell(f) != payload + 8 || fseek(f, payload, SEEK_SET) ||
+        fread(mag, 1, 4, f) != 4 || memcmp(mag, "MXZ0", 4) || fread(&e, 4, 1, f) != 1) {
+        fclose(f);
+        die("%s: MXZ0 trailer missing", path);
+    }
+    fclose(f);
+    return e;
+}
+
+static void test_gemm_extremes(void)
+{
+    struct mxcase cs;
+    struct gemm g;
+    unsigned nan, inf, sub, negzero, elems;
+    uint32_t e;
+    uint64_t seq;
+    int fd, st;
+
+    load_case("extremes", &cs);
+    if (cs.k < 64)
+        die("extremes k=%u, want >= 64", cs.k);
+    elems = cs.m * cs.n;
+    count_expected(&cs, &nan, &inf, &sub, &negzero);
+    e = read_zero_from_negzero("extremes", &cs);
+    if (!nan || !inf || !sub || !e || negzero)
+        die("expected counts nan %u inf %u subnormal %u negzero %u zero_from_negzero %u",
+            nan, inf, sub, negzero, e);
+
+    fd = open_node();
+    gemm_new(fd, &cs, 1, &g);
+    seq = gemm_submit(fd, &g, 0);
+    st = wait_seq(fd, seq, SEC_NS(5));
+    if (st)
+        die("extremes: wait status %d", st);
+    check_c(&cs, g.c[0].map, "gemm_extremes");
+    gemm_close(fd, &g);
+    close(fd);
+    printf("%s: bit-exact, %u elements, nan %u inf %u subnormal %u negzero %u zero_from_negzero %u\n",
+           test_name, elems, nan, inf, sub, negzero, e);
+}
+
 /* ---- dispatch ---- */
 
 static const struct test {
@@ -1493,6 +1777,12 @@ static const struct test {
       "4 threads submit and wait on one fd for 10 s with jobs queued, all correct, all seqs completed" },
     { "bad", 0, test_bad,
       "every invalid submit -> -EINVAL/-ENOENT and no device activity" },
+    { "uapi_negatives", 0, test_uapi_negatives,
+      "header-documented errno for each RR-m19 negative, then k=32 m=1 n=1 bit-exact" },
+    { "shared_bo_offsets", 0, test_shared_bo_offsets,
+      "one BO, A/B/C at non-zero offsets, two jobs in flight, bit-exact" },
+    { "gemm_extremes", 0, test_gemm_extremes,
+      "NaN, Inf, subnormal and zero-from-minus-zero, bit-exact" },
     { "close_queued", 0, test_close_queued,
       "close + unmap every BO while the job is queued; job still completes" },
     { "wait_timeout", 0, test_wait_timeout,
