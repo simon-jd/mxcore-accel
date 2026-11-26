@@ -2,16 +2,12 @@
 /*
  * Guest-side tests for the mxcore-accel driver (static binary, built by scripts/build-guest-tests.sh).
  *
- *   mxgemm_test small|max          one GEMM from /tests/cases/{small,max}.bin, bit-exact
- *   mxgemm_test multi              4 processes x 16 queued submits, all correct, all seqs completed
- *   mxgemm_test bad                every invalid submit -> -EINVAL and no device activity
- *   mxgemm_test close_queued       close + unmap every BO while the job is queued; job still completes
- *   mxgemm_test wait_timeout       WAIT 10 ms on a stalled device -> -ETIMEDOUT, then recovers
- *   mxgemm_test lost_irq           completion IRQ dropped -> job recovered by the timeout handler, no reset
- *   mxgemm_test reset_waiting      stalled device, two waiting processes -> reset, nobody hangs past 2 s
- *   mxgemm_test pause_at_timeout   device pauses 600 ms (timeout 500) then finishes -> no reset, bit-exact
- *   mxgemm_test kill_inflight      SIGKILL a process with 8 jobs on the ring; others unaffected, all freed
- *   mxgemm_test stress SECONDS     random submits / kills / fault toggles, then every invariant holds
+ * Usage: mxgemm_test TEST [ARG]. The tests, their arguments and what each one checks are listed once, in the
+ * tests[] table at the end of this file; mxgemm_test without arguments prints that table. The wrappers
+ * tests/guest/test_*.sh run one test each.
+ *
+ * A test prints its results on stdout as lines "<test>: ..." (scripts/summarize-run.sh collects them for
+ * docs/results/runs.md) and exits 0. A failure prints "<test>: FAIL: ..." on stderr and exits 1.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,7 +32,14 @@
 #define NODE "/dev/accel/accel0"
 #define REGS "/sys/kernel/debug/mxcore/regs"
 
+/* WAIT timeouts (drm_mxcore_wait.timeout_ns) */
+#define MS_NS(ms) ((int64_t)(ms) * 1000 * 1000)
+#define SEC_NS(s) ((int64_t)(s) * 1000 * 1000 * 1000)
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
 static const char *test_name = "mxgemm_test";
+static char **test_args;    /* the test's arguments (after its name) */
 
 static void die(const char *fmt, ...)
 {
@@ -48,6 +51,8 @@ static void die(const char *fmt, ...)
     fputc('\n', stderr);
     exit(1);
 }
+
+/* ---- device access ---- */
 
 struct mxcase {
     uint32_t m, n, k;
@@ -190,34 +195,111 @@ static void hostctl(const char *req)
         die("hostctl %s failed", req);
 }
 
-static double now_ms(void);
+/* ---- helpers ---- */
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+/* One GEMM's buffers: A and B filled from a case, nc C buffers (0xA5) to submit into. */
+#define GEMM_MAX_C 16
+struct gemm {
+    const struct mxcase *cs;
+    struct bo a, b, c[GEMM_MAX_C];
+    int nc;
+};
+
+/* Adds one C buffer, filled with 0xA5; returns its index. */
+static int gemm_add_c(int fd, struct gemm *g)
+{
+    if (g->nc == GEMM_MAX_C)
+        die("more than %d C buffers", GEMM_MAX_C);
+    g->c[g->nc] = bo_new(fd, g->cs->c_len);
+    memset(g->c[g->nc].map, 0xA5, g->cs->c_len);
+    return g->nc++;
+}
+
+static void gemm_new(int fd, const struct mxcase *cs, int nc, struct gemm *g)
+{
+    g->cs = cs;
+    g->nc = 0;
+    g->a = bo_new(fd, cs->a_len);
+    g->b = bo_new(fd, cs->b_len);
+    memcpy(g->a.map, cs->a, cs->a_len);
+    memcpy(g->b.map, cs->b, cs->b_len);
+    while (g->nc < nc)
+        gemm_add_c(fd, g);
+}
+
+static uint64_t gemm_submit(int fd, struct gemm *g, int i)
+{
+    return submit(fd, &g->a, &g->b, &g->c[i], g->cs->m, g->cs->n, g->cs->k);
+}
+
+static void gemm_close(int fd, struct gemm *g)
+{
+    bo_close(fd, &g->a);
+    bo_close(fd, &g->b);
+    for (int i = 0; i < g->nc; i++)
+        bo_close(fd, &g->c[i]);
+}
+
+/* Poll a debugfs counter until it reaches @want or @ms pass; returns its last value. */
+static uint64_t reg_wait(const char *name, uint64_t want, int ms)
+{
+    uint64_t v = reg(name);
+    for (int i = 0; i < ms / 10 && v != want; i++) {
+        usleep(10000);
+        v = reg(name);
+    }
+    return v;
+}
+
+/* Every job and buffer is gone once nothing is queued: the end state each fault test must reach. */
+static void expect_quiescent(const char *what, uint64_t bos0)
+{
+    uint64_t jobs = reg_wait("jobs", 0, 5000), bos = reg_wait("bos", bos0, 5000);
+    uint64_t inflight = reg("inflight");
+    if (jobs || inflight || bos != bos0)
+        die("%s: not quiescent: jobs %" PRIu64 " inflight %" PRIu64 " bos %" PRIu64 " (want 0/0/%" PRIu64 ")",
+            what, jobs, inflight, bos, bos0);
+}
+
+/* ---- functional tests ---- */
 
 static void run_one(int fd, const char *name)
 {
     struct mxcase cs;
+    struct gemm g;
     load_case(name, &cs);
-    struct bo a = bo_new(fd, cs.a_len), b = bo_new(fd, cs.b_len), c = bo_new(fd, cs.c_len);
-    memcpy(a.map, cs.a, cs.a_len);
-    memcpy(b.map, cs.b, cs.b_len);
-    memset(c.map, 0xA5, cs.c_len);
+    gemm_new(fd, &cs, 1, &g);
     uint64_t ext0 = reg("extensions"), resets0 = reg("resets");
     double t0 = now_ms();
-    uint64_t seq = submit(fd, &a, &b, &c, cs.m, cs.n, cs.k);
+    uint64_t seq = gemm_submit(fd, &g, 0);
     /* 60 s: the RTL backend needs ~8 s for the max case (the driver extends its timeout while PROGRESS moves) */
-    int st = wait_seq(fd, seq, 60LL * 1000 * 1000 * 1000);
+    int st = wait_seq(fd, seq, SEC_NS(60));
     double dt = now_ms() - t0;
     if (st)
         die("%s: wait status %d", name, st);
-    check_c(&cs, c.map, name);
+    check_c(&cs, g.c[0].map, name);
     printf("%s: %ux%ux%u seq %" PRIu64 " bit-exact, %.1f ms submit to done, backend %s, "
            "timeout extensions +%" PRIu64 ", resets +%" PRIu64 "\n", name, cs.m, cs.n, cs.k, seq, dt,
            reg("BACKEND") ? "rtl" : "c", reg("extensions") - ext0, reg("resets") - resets0);
     /* A slow job that keeps making progress (backend=rtl, max) must be extended, never reset. */
     if (reg("resets") != resets0)
         die("%s: the device was reset while computing a healthy job", name);
-    bo_close(fd, &a);
-    bo_close(fd, &b);
-    bo_close(fd, &c);
+    gemm_close(fd, &g);
+}
+
+/* small, max: the test's name is the case's name */
+static void test_case(void)
+{
+    int fd = open_node();
+    run_one(fd, test_name);
+    close(fd);
 }
 
 #define MP_PROCS 4
@@ -229,29 +311,24 @@ static void multi_child(int id)
     snprintf(name, sizeof(name), "mp%d", id);
     int fd = open_node();
     struct mxcase cs;
-    load_case(name, &cs);
-    struct bo a = bo_new(fd, cs.a_len), b = bo_new(fd, cs.b_len), c[MP_JOBS];
+    struct gemm g;
     uint64_t seq[MP_JOBS];
-    memcpy(a.map, cs.a, cs.a_len);
-    memcpy(b.map, cs.b, cs.b_len);
+    load_case(name, &cs);
+    gemm_new(fd, &cs, 0, &g);
     for (int j = 0; j < MP_JOBS; j++) {
-        c[j] = bo_new(fd, cs.c_len);
-        memset(c[j].map, 0xA5, cs.c_len);
-        seq[j] = submit(fd, &a, &b, &c[j], cs.m, cs.n, cs.k);
+        gemm_add_c(fd, &g);     /* allocated one by one between the submits, so jobs start while we queue */
+        seq[j] = gemm_submit(fd, &g, j);
         if (j && seq[j] <= seq[j - 1])
             die("%s: seq not increasing (%" PRIu64 " after %" PRIu64 ")", name, seq[j], seq[j - 1]);
     }
     for (int j = MP_JOBS - 1; j >= 0; j--) {   /* wait out of order on purpose */
-        int st = wait_seq(fd, seq[j], 30LL * 1000 * 1000 * 1000);
+        int st = wait_seq(fd, seq[j], SEC_NS(30));
         if (st)
             die("%s job %d: status %d", name, j, st);
     }
-    for (int j = 0; j < MP_JOBS; j++) {
-        check_c(&cs, c[j].map, name);
-        bo_close(fd, &c[j]);
-    }
-    bo_close(fd, &a);
-    bo_close(fd, &b);
+    for (int j = 0; j < MP_JOBS; j++)
+        check_c(&cs, g.c[j].map, name);
+    gemm_close(fd, &g);
     close(fd);
     exit(0);
 }
@@ -343,7 +420,7 @@ static void test_bad(void)
 
     /* The device still works afterwards. */
     struct drm_mxcore_submit s = good;
-    if (submit_raw(fd, &s) || wait_seq(fd, s.seq, 5LL * 1000 * 1000 * 1000))
+    if (submit_raw(fd, &s) || wait_seq(fd, s.seq, SEC_NS(5)))
         die("good submit after bad ones failed");
     printf("bad: %d invalid submits rejected, device untouched\n", nc);
     bo_close(fd, &a);
@@ -356,20 +433,17 @@ static void test_close_queued(void)
 {
     int fd = open_node();
     struct mxcase cs;
+    struct gemm g;
     load_case("small", &cs);
     uint64_t bos0 = reg("bos");
-    struct bo a = bo_new(fd, cs.a_len), b = bo_new(fd, cs.b_len), c = bo_new(fd, cs.c_len);
-    memcpy(a.map, cs.a, cs.a_len);
-    memcpy(b.map, cs.b, cs.b_len);
+    gemm_new(fd, &cs, 1, &g);
     hostctl("qom-set x-fault-stall true");
-    uint64_t seq = submit(fd, &a, &b, &c, cs.m, cs.n, cs.k);
-    bo_close(fd, &a);
-    bo_close(fd, &b);
-    bo_close(fd, &c);
+    uint64_t seq = gemm_submit(fd, &g, 0);
+    gemm_close(fd, &g);
     if (reg("bos") != bos0 + 3)
         die("BOs freed while their job is queued (bos %" PRIu64 ", want %" PRIu64 ")", reg("bos"), bos0 + 3);
     hostctl("qom-set x-fault-stall false");
-    int st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
+    int st = wait_seq(fd, seq, SEC_NS(5));
     if (st)
         die("wait status %d", st);
     for (int i = 0; i < 100 && reg("bos") != bos0; i++)
@@ -384,95 +458,28 @@ static void test_wait_timeout(void)
 {
     int fd = open_node();
     struct mxcase cs;
+    struct gemm g;
     load_case("small", &cs);
-    struct bo a = bo_new(fd, cs.a_len), b = bo_new(fd, cs.b_len), c = bo_new(fd, cs.c_len);
-    memcpy(a.map, cs.a, cs.a_len);
-    memcpy(b.map, cs.b, cs.b_len);
-    memset(c.map, 0xA5, cs.c_len);
+    gemm_new(fd, &cs, 1, &g);
     hostctl("qom-set x-fault-stall true");
-    uint64_t seq = submit(fd, &a, &b, &c, cs.m, cs.n, cs.k);
-    int st = wait_seq(fd, seq, 10LL * 1000 * 1000);
+    uint64_t seq = gemm_submit(fd, &g, 0);
+    int st = wait_seq(fd, seq, MS_NS(10));
     if (st != -ETIMEDOUT)
         die("stalled WAIT 10 ms: status %d, want %d", st, -ETIMEDOUT);
     st = wait_seq(fd, seq, 0);
     if (st != -ETIMEDOUT)
         die("stalled WAIT poll: status %d, want %d", st, -ETIMEDOUT);
     hostctl("qom-set x-fault-stall false");
-    st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
+    st = wait_seq(fd, seq, SEC_NS(5));
     if (st)
         die("WAIT after clearing the stall: status %d", st);
-    check_c(&cs, c.map, "wait_timeout");
+    check_c(&cs, g.c[0].map, "wait_timeout");
     printf("wait_timeout: -ETIMEDOUT while stalled, completed after\n");
-    bo_close(fd, &a);
-    bo_close(fd, &b);
-    bo_close(fd, &c);
+    gemm_close(fd, &g);
     close(fd);
 }
 
-/* ---- fault tests (Task 7) ---- */
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
-
-/* One GEMM's buffers: A and B filled from a case, @nc C buffers. */
-#define MAX_C 8
-struct gemm {
-    const struct mxcase *cs;
-    struct bo a, b, c[MAX_C];
-    int nc;
-};
-
-static void gemm_new(int fd, const struct mxcase *cs, int nc, struct gemm *g)
-{
-    g->cs = cs;
-    g->nc = nc;
-    g->a = bo_new(fd, cs->a_len);
-    g->b = bo_new(fd, cs->b_len);
-    memcpy(g->a.map, cs->a, cs->a_len);
-    memcpy(g->b.map, cs->b, cs->b_len);
-    for (int i = 0; i < nc; i++) {
-        g->c[i] = bo_new(fd, cs->c_len);
-        memset(g->c[i].map, 0xA5, cs->c_len);
-    }
-}
-
-static uint64_t gemm_submit(int fd, struct gemm *g, int i)
-{
-    return submit(fd, &g->a, &g->b, &g->c[i], g->cs->m, g->cs->n, g->cs->k);
-}
-
-static void gemm_close(int fd, struct gemm *g)
-{
-    bo_close(fd, &g->a);
-    bo_close(fd, &g->b);
-    for (int i = 0; i < g->nc; i++)
-        bo_close(fd, &g->c[i]);
-}
-
-/* Poll a debugfs counter until it reaches @want or @ms pass; returns its last value. */
-static uint64_t reg_wait(const char *name, uint64_t want, int ms)
-{
-    uint64_t v = reg(name);
-    for (int i = 0; i < ms / 10 && v != want; i++) {
-        usleep(10000);
-        v = reg(name);
-    }
-    return v;
-}
-
-/* Every job and buffer is gone once nothing is queued: the end state each fault test must reach. */
-static void expect_quiescent(const char *what, uint64_t bos0)
-{
-    uint64_t jobs = reg_wait("jobs", 0, 5000), bos = reg_wait("bos", bos0, 5000);
-    uint64_t inflight = reg("inflight");
-    if (jobs || inflight || bos != bos0)
-        die("%s: not quiescent: jobs %" PRIu64 " inflight %" PRIu64 " bos %" PRIu64 " (want 0/0/%" PRIu64 ")",
-            what, jobs, inflight, bos, bos0);
-}
+/* ---- fault tests ---- */
 
 static void test_lost_irq(void)
 {
@@ -486,7 +493,7 @@ static void test_lost_irq(void)
     hostctl("qom-set x-fault-drop-irq true");
     double t0 = now_ms();
     uint64_t seq = gemm_submit(fd, &g, 0);
-    int st = wait_seq(fd, seq, 3LL * 1000 * 1000 * 1000);
+    int st = wait_seq(fd, seq, SEC_NS(3));
     double dt = now_ms() - t0;
     hostctl("qom-set x-fault-drop-irq false");
     if (st)
@@ -503,7 +510,7 @@ static void test_lost_irq(void)
     for (int i = 0; i < 4; i++)
         seqs[i] = gemm_submit(fd, &g, i + 1);
     for (int i = 0; i < 4; i++)
-        if ((st = wait_seq(fd, seqs[i], 3LL * 1000 * 1000 * 1000)))
+        if ((st = wait_seq(fd, seqs[i], SEC_NS(3))))
             die("job after recovery: status %d", st);
     double dt2 = now_ms() - t0;
     if (dt2 > 250)
@@ -600,7 +607,7 @@ static void test_stall_inflight(void)
     double t0 = now_ms();
     uint64_t first = gemm_submit(fd, &g, 0);
     uint64_t seq = gemm_submit(fd, &g, 1);
-    if (wait_seq(fd, first, 5LL * 1000 * 1000 * 1000))
+    if (wait_seq(fd, first, SEC_NS(5)))
         die("first job did not complete");
     double t_moved = now_ms();
     uint64_t p = reg("PROGRESS");
@@ -635,7 +642,7 @@ static void test_stall_inflight(void)
     hostctl("qom-set x-fault-delay-ms 0");
     if (!t_reset)
         die("no reset within 40 s of stalling a started job");
-    int st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
+    int st = wait_seq(fd, seq, SEC_NS(5));
     if (st != -ETIMEDOUT)
         die("stalled job: status %d, want -ETIMEDOUT (%d)", st, -ETIMEDOUT);
     double t_stop = t_moved > t_stall ? t_moved : t_stall;
@@ -676,7 +683,7 @@ static void test_pause_at_timeout(void)
     hostctl("qom-set x-fault-delay-ms 600");
     double t0 = now_ms();
     uint64_t seq = gemm_submit(fd, &g, 0);
-    int st = wait_seq(fd, seq, 5LL * 1000 * 1000 * 1000);
+    int st = wait_seq(fd, seq, SEC_NS(5));
     double dt = now_ms() - t0;
     hostctl("qom-set x-fault-delay-ms 0");
     uint64_t resets = reg("resets") - resets0, timeouts = reg("timeouts") - timeouts0;
@@ -724,7 +731,7 @@ static void kill_bystander(const struct mxcase *cs)
     for (int i = 0; i < 4; i++)
         seq[i] = gemm_submit(fd, &g, i);
     for (int i = 0; i < 4; i++) {
-        int st = wait_seq(fd, seq[i], 10LL * 1000 * 1000 * 1000);
+        int st = wait_seq(fd, seq[i], SEC_NS(10));
         if (st)
             die("bystander job %d: status %d", i, st);
         check_c(cs, g.c[i].map, "bystander");
@@ -773,6 +780,7 @@ static void test_kill_inflight(void)
 /* stress: workers submit random GEMMs; the parent kills/respawns them and toggles faults. */
 #define ST_WORKERS 4
 #define ST_CASES 5
+#define MAX_C 8 /* jobs per worker batch: 1 + rand % MAX_C (changing it changes the seeded schedule) */
 #define ST_LONG_STALL_US 1000000 /* job_timeout_ms (500) + MXCORE_PROGRESS_PROBE_MS (200) + 300 ms host slack */
 static const char *st_case_names[ST_CASES] = { "small", "mp0", "mp1", "mp2", "mp3" };
 static struct mxcase st_cases[ST_CASES];
@@ -839,8 +847,9 @@ static void stress_reap(pid_t p)
             WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
 }
 
-static void test_stress(int seconds)
+static void test_stress(void)
 {
+    int seconds = atoi(test_args[0]);
     for (int i = 0; i < ST_CASES; i++)
         load_case(st_case_names[i], &st_cases[i]);
     struct st_stats *st = mmap(NULL, sizeof(*st), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -920,43 +929,68 @@ static void test_stress(int seconds)
     close(fd);
 }
 
+/* ---- dispatch ---- */
+
+static const struct test {
+    const char *name;
+    int nargs;              /* arguments after the name (in test_args) */
+    void (*fn)(void);
+    const char *help;
+} tests[] = {
+    { "small", 0, test_case,
+      "one GEMM from /tests/cases/small.bin, bit-exact" },
+    { "max", 0, test_case,
+      "one GEMM from /tests/cases/max.bin, bit-exact" },
+    { "multi", 0, test_multi,
+      "4 processes x 16 queued submits, all correct, all seqs completed" },
+    { "bad", 0, test_bad,
+      "every invalid submit -> -EINVAL/-ENOENT and no device activity" },
+    { "close_queued", 0, test_close_queued,
+      "close + unmap every BO while the job is queued; job still completes" },
+    { "wait_timeout", 0, test_wait_timeout,
+      "WAIT 10 ms on a stalled device -> -ETIMEDOUT, then recovers" },
+    { "lost_irq", 0, test_lost_irq,
+      "completion IRQ dropped -> job recovered by the timeout handler, no reset" },
+    { "reset_waiting", 0, test_reset_waiting,
+      "stalled device, two waiting processes -> reset, nobody hangs past 2 s" },
+    { "stall_inflight", 0, test_stall_inflight,
+      "a started job stalls -> reset about one timeout period after PROGRESS stops, not two" },
+    { "pause_at_timeout", 0, test_pause_at_timeout,
+      "device pauses 600 ms (timeout 500) then finishes -> no reset, bit-exact" },
+    { "kill_inflight", 0, test_kill_inflight,
+      "SIGKILL a process with 8 jobs on the ring; others unaffected, all freed" },
+    { "stress", 1, test_stress,
+      "SECONDS: random submits / kills / fault toggles for SECONDS, then every invariant holds" },
+};
+
+static void usage(void)
+{
+    fprintf(stderr, "usage: mxgemm_test TEST [ARG]\n");
+    for (size_t i = 0; i < ARRAY_SIZE(tests); i++)
+        fprintf(stderr, "  %-17s %s\n", tests[i].name, tests[i].help);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 3 && !strcmp(argv[1], "stress")) {
-        test_name = argv[1];
-        setvbuf(stdout, NULL, _IOLBF, 0);
-        test_stress(atoi(argv[2]));
-        return 0;
+    const struct test *t = NULL;
+    for (size_t i = 0; argc >= 2 && i < ARRAY_SIZE(tests); i++)
+        if (!strcmp(argv[1], tests[i].name))
+            t = &tests[i];
+    if (argc < 2) {
+        usage();
+        die("no test given");
     }
-    if (argc != 2)
-        die("usage: mxgemm_test small|max|multi|bad|close_queued|wait_timeout|lost_irq|reset_waiting|stall_inflight|"
-            "kill_inflight|stress SECONDS");
-    test_name = argv[1];
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    if (!strcmp(argv[1], "small") || !strcmp(argv[1], "max")) {
-        int fd = open_node();
-        run_one(fd, argv[1]);
-        close(fd);
-    } else if (!strcmp(argv[1], "multi")) {
-        test_multi();
-    } else if (!strcmp(argv[1], "bad")) {
-        test_bad();
-    } else if (!strcmp(argv[1], "close_queued")) {
-        test_close_queued();
-    } else if (!strcmp(argv[1], "wait_timeout")) {
-        test_wait_timeout();
-    } else if (!strcmp(argv[1], "lost_irq")) {
-        test_lost_irq();
-    } else if (!strcmp(argv[1], "reset_waiting")) {
-        test_reset_waiting();
-    } else if (!strcmp(argv[1], "stall_inflight")) {
-        test_stall_inflight();
-    } else if (!strcmp(argv[1], "pause_at_timeout")) {
-        test_pause_at_timeout();
-    } else if (!strcmp(argv[1], "kill_inflight")) {
-        test_kill_inflight();
-    } else {
+    if (!t) {
+        usage();
         die("unknown test %s", argv[1]);
     }
+    if (argc != 2 + t->nargs) {
+        usage();
+        die("%s takes %d argument(s), got %d", t->name, t->nargs, argc - 2);
+    }
+    test_name = argv[1];
+    test_args = argv + 2;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    t->fn();
     return 0;
 }
