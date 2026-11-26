@@ -41,6 +41,10 @@ independent review (I4), `devbox/run.sh` mounts the checkout at its own path ins
 
 ## Device interface (BAR0, 4 KiB, little endian)
 
+These interface tables are the plan of record. The current interface is `docs/device.md` (registers, descriptor,
+behaviour) and `include/uapi/drm/mxcore_accel.h` (ioctls, structs, status values). Task 8 added the PROGRESS
+register and ERROR_CODE 5 below.
+
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | 0x000 | ID | RO | `0x4D584331` ("MXC1") |
@@ -55,8 +59,9 @@ independent review (I4), `devbox/run.sh` mounts the checkout at its own path ins
 | 0x028 | RING_HEAD | RO | index of the next descriptor the device will read |
 | 0x02C | COMPLETED_SEQ_LO | RO | `seq` of the last finished descriptor (low 32 bits) |
 | 0x030 | COMPLETED_SEQ_HI | RO | high 32 bits |
-| 0x034 | ERROR_CODE | RO | 0 none; 1 bad size; 2 DMA fault; 3 reserved; 4 ring misconfigured |
+| 0x034 | ERROR_CODE | RO | 0 none; 1 bad size; 2 DMA fault; 3 reserved; 4 ring misconfigured; 5 backend failure (added in Task 8) |
 | 0x038 | BACKEND | RO | 0 C reference; 1 RTL |
+| 0x03C | PROGRESS | RO | count (mod 2^32) of block dot products computed (added in Task 8) |
 
 Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k, u32 flags, u64 seq, u8 rsvd[16]`.
 - A: M rows × (K/32) blocks; B: N columns × (K/32) blocks; each block is a 32-byte slot (16 bytes of elements in the
@@ -70,6 +75,8 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
   cleared or reset).
 
 ## Driver interface (`include/uapi/drm/mxcore_accel.h`)
+
+Plan of record; the header itself is the current definition.
 
 `DRM_COMMAND_BASE + n`, all structs naturally aligned with explicit padding:
 - `0 MXCORE_BO_CREATE { u64 size; u32 handle (out); u32 pad; }` — DMA-contiguous buffer (GEM DMA helpers)
