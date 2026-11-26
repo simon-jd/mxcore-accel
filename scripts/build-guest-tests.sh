@@ -14,4 +14,6 @@ gcc -O2 -g -Wall -Wextra -Werror -std=gnu11 -static -pthread \
 python3 scripts/gen-gemm-case.py small 4 4 64
 python3 scripts/gen-gemm-case.py max 256 256 4096
 for i in 0 1 2 3; do python3 scripts/gen-gemm-case.py "mp$i" $((8 + 8 * i)) $((24 - 4 * i)) $((256 * (i + 1))); done
+python3 scripts/gen-gemm-case.py min1 1 1 32
+python3 scripts/gen-gemm-case.py --extremes extremes
 ls -l build/guest-bin out/cases

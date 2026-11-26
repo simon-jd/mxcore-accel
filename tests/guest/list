@@ -5,6 +5,9 @@ test_gemm_max.sh
 test_multi_process.sh
 test_threads_one_fd.sh
 test_bad_sizes.sh
+test_uapi_negatives.sh
+test_shared_bo_offsets.sh
+test_gemm_extremes.sh
 test_close_bo_queued.sh
 test_wait_timeout.sh
 test_lost_irq.sh
