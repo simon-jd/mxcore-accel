@@ -961,7 +961,7 @@ static void test_stress(void)
     uint64_t bos0 = reg("bos"), resets0 = reg("resets"), lost0 = reg("lost_irqs");
     unsigned seed = 12345;
     pid_t w[ST_WORKERS];
-    int kills = 0, stalls = 0, long_stalls = 0, long_with_job = 0, drops = 0, delays = 0;
+    int kills = 0, stalls = 0, long_stalls = 0, long_with_job = 0, long_paired = 0, drops = 0, delays = 0;
 
     for (int i = 0; i < ST_WORKERS; i++)
         w[i] = stress_spawn(rand_r(&seed), st);
@@ -979,23 +979,40 @@ static void test_stress(void)
             kills++;
             break;
         case 1: {
-            /* 100-1300 ms. A stall of ST_LONG_STALL_US or more outlasts one hang window plus the probe. */
+            /*
+             * 100-1300 ms. A stall of ST_LONG_STALL_US or more outlasts one hang window plus the
+             * probe. Count it only when the hang rule itself is met: a job was already on the
+             * ring, and neither PROGRESS nor COMPLETED_SEQ moved. A late handler gets another
+             * 400 ms, still inside the stall. One rand_r draws the duration, as before.
+             */
             unsigned us = 100000 + rand_r(&seed) % 1200000;
-            uint64_t on_ring, progress;
+            uint64_t on_ring, progress, seq0, resets_at, resets_end;
             int stuck = 0;
             hostctl("qom-set x-fault-stall true");
             on_ring = reg("inflight");
             progress = reg("PROGRESS");
+            seq0 = reg("DONE_SEQ_LO");
+            resets_at = reg("resets");
             usleep(us);
             /* Read before releasing: a later start would move PROGRESS and hide the stall. */
-            if (us >= ST_LONG_STALL_US && on_ring && reg("PROGRESS") == progress)
-                stuck = 1;
+            if (us >= ST_LONG_STALL_US && on_ring &&
+                reg("PROGRESS") == progress && reg("DONE_SEQ_LO") == seq0) {
+                int w;
+
+                for (w = 0; w < 40 && reg("resets") == resets_at; w++)
+                    usleep(10000);
+                if (reg("PROGRESS") == progress && reg("DONE_SEQ_LO") == seq0)
+                    stuck = 1;
+            }
+            resets_end = reg("resets");
             hostctl("qom-set x-fault-stall false");
             stalls++;
-            if (us >= ST_LONG_STALL_US) {
+            if (us >= ST_LONG_STALL_US)
                 long_stalls++;
-                if (stuck)
-                    long_with_job++;
+            if (stuck) {
+                long_with_job++;
+                if (resets_end != resets_at)
+                    long_paired++;
             }
             break;
         }
@@ -1023,10 +1040,10 @@ static void test_stress(void)
             reg("ERROR_CODE"));
     uint64_t resets = reg("resets") - resets0, lost = reg("lost_irqs") - lost0;
     printf("stress: %ds, %" PRIu64 " ok, %" PRIu64 " -ETIMEDOUT, %" PRIu64 " -EIO, %" PRIu64 " abandoned; "
-           "%d kills, %d stalls (%d >= %d ms, %d with a job and no PROGRESS change), %d irq drops, %d delay changes; "
-           "resets +%" PRIu64 ", lost irqs +%" PRIu64 "\n",
+           "%d kills, %d stalls (%d >= %d ms, %d with a job and frozen seq/progress, %d reset before release), "
+           "%d irq drops, %d delay changes; resets +%" PRIu64 ", lost irqs +%" PRIu64 "\n",
            seconds, st->ok, st->etimedout, st->eio, st->abandoned, kills, stalls, long_stalls,
-           ST_LONG_STALL_US / 1000, long_with_job, drops, delays, resets, lost);
+           ST_LONG_STALL_US / 1000, long_with_job, long_paired, drops, delays, resets, lost);
     if (!st->ok)
         die("stress: no job completed");
     /* The workers wait forever: a job is finished (0) or lost (-EIO), never "not finished yet". */
@@ -1034,18 +1051,20 @@ static void test_stress(void)
         die("stress: %" PRIu64 " infinite WAITs returned -ETIMEDOUT (want 0: a reset job reports -EIO)",
             st->etimedout);
     /*
-     * Asserted here: any stall of >= ST_LONG_STALL_US produces resets > 0 and a guilty -EIO.
-     * Also, each such stall that already had a job on the ring when it took effect, and during
-     * which PROGRESS did not change, produces its own reset (resets >= that count). A long stall
-     * on an empty ring, or one whose job kept moving PROGRESS, is in long_stalls only.
+     * If any stall lasted >= ST_LONG_STALL_US, the run's reset count and its guilty -EIO count
+     * are both non-zero. That is one total, not a count per stall: a medium stall, a second
+     * reset inside one stall, or a job that arrived after the sample can increment resets too.
+     * Separately, each stall that already had a job on the ring and during which neither
+     * PROGRESS nor COMPLETED_SEQ changed must itself increment resets before it is released
+     * (long_paired == long_with_job). A long stall on an empty ring, or one whose registers
+     * moved, is in long_stalls only.
      */
     if (long_stalls && (!resets || !st->eio))
         die("stress: %d stalls of >= %d ms but resets +%" PRIu64 ", %" PRIu64 " -EIO (want both > 0)",
             long_stalls, ST_LONG_STALL_US / 1000, resets, st->eio);
-    if (long_with_job && resets < (uint64_t)long_with_job)
-        die("stress: %d stalls of >= %d ms had a job and no PROGRESS change but resets +%" PRIu64
-            " (want >= %d)",
-            long_with_job, ST_LONG_STALL_US / 1000, resets, long_with_job);
+    if (long_with_job != long_paired)
+        die("stress: %d stalls of >= %d ms had a job and frozen seq/progress but %d reset before release",
+            long_with_job, ST_LONG_STALL_US / 1000, long_paired);
     if (drops && !lost)
         die("stress: %d irq drop windows but no lost interrupt was recovered", drops);
 
