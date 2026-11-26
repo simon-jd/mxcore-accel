@@ -23,6 +23,8 @@ expect splat gpf         'general protection fault, probably for non-canonical a
 expect splat oops        'Oops: 0002 [#1] PREEMPT SMP NOPTI'
 expect splat ubsan       'UBSAN: shift-out-of-bounds in drivers/accel/mxcore/mxcore_job.c:12:3'
 expect splat rcu_stall   'rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:'
+expect splat rcu_self    'rcu: INFO: rcu_preempt self-detected stall on CPU'
+expect splat rcu_expedited 'rcu: INFO: rcu_preempt detected expedited stalls on CPUs/tasks: { 1-... } 21002 jiffies s: 157 root: 0x2/.'
 expect splat soft_lockup 'watchdog: BUG: soft lockup - CPU#1 stuck for 26s! [mxgemm_test:90]'
 expect pass  kcsan_other 'BUG: KCSAN: data-race in n_tty_receive_buf_common / n_tty_write'
 # A KCSAN report is only ours if a driver/DRM frame is in an access's own stack, not in the context an interrupt
@@ -54,4 +56,29 @@ expect splat kcsan_driver_irq \
 expect splat kcsan_driver_task \
     "$(kcsan_report "$IRQ_TOP|asm_common_interrupt+0x26/0x40|_raw_spin_unlock_irqrestore+0x2a/0x50" "$INTERRUPTED")"
 expect splat kcsan_driver_header 'BUG: KCSAN: data-race in mxcore_job_run / mxcore_irq'
+# A new BUG: KCSAN header must classify the report that is still open. The first case is a truncated
+# driver report followed by a complete unrelated one (fail). The second is truncated unrelated, then
+# a complete unrelated one (pass).
+trunc_ours='BUG: KCSAN: data-race in mxcore_irq_thread / mxcore_job_run
+
+write to 0xffff888000000000 of 8 bytes by task 1 on cpu 0:
+ mxcore_irq_thread+0x10/0x20 [mxcore]
+BUG: KCSAN: data-race in n_tty_read / n_tty_write
+
+read to 0xffff888000000100 of 8 bytes by task 2 on cpu 1:
+ n_tty_read+0x1/0x2
+
+Reported by Kernel Concurrency Sanitizer on:'
+trunc_other='BUG: KCSAN: data-race in n_tty_read / n_tty_write
+
+read to 0xffff888000000100 of 8 bytes by task 2 on cpu 1:
+ n_tty_read+0x1/0x2
+BUG: KCSAN: data-race in n_tty_read / n_tty_write
+
+read to 0xffff888000000100 of 8 bytes by task 2 on cpu 1:
+ n_tty_read+0x1/0x2
+
+Reported by Kernel Concurrency Sanitizer on:'
+expect splat kcsan_trunc_ours "$trunc_ours"
+expect pass  kcsan_trunc_other "$trunc_other"
 if [ $fail = 0 ]; then echo "test-check-serial: PASS"; else echo "test-check-serial: FAIL"; exit 1; fi
