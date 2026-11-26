@@ -18,6 +18,8 @@ fetched from the network:
 | R4, refactor | `1ce66f9` | 2.32-39.40 | below, and the build host's R4 evidence archive (no KCSAN report in its C/KCSAN log; out/check step logs are gone) |
 | R5, fix run | `03bf083` | 2.84-37.78 | below, and the build host's R5 evidence archive |
 
+`<portfolio>` is the directory that holds this repository on the build host (as in `docs/plan.md`); the run archives
+there are outside the repository and are not published, which is why the result lines are kept here.
 Ranges quoted in README and `docs/results/` are min-max over R0-R5 (R1's values as the round-2 recheck reported them).
 R4's load average is the min-max of `/proc/loadavg`'s 1-minute field, 23 samples taken every 30 s during the run
 (2.32 to 39.40). The run started at 2026-11-26T07:31:24Z, which is 2026-11-25 on this machine's local clock.

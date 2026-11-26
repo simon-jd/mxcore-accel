@@ -175,7 +175,7 @@ and RTL/C 13× (README); those docs were updated in the commit after this run.
 
 R5 is `scripts/check-all.sh --clean` at `03bf083` (started 2026-11-26T16:10:08Z, finished 2026-11-26T16:21:21Z,
 `check-all: PASS`). Its result lines are the R5 section of `docs/results/runs.md`. The archive is
-the build host's R5 evidence archive.
+the build host's R5 evidence archive (outside the repository).
 
 | Finding | Commit(s) | Test | Evidence |
 |---|---|---|---|
