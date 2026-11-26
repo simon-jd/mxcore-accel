@@ -189,6 +189,12 @@ static int mxcore_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mx->irq = irq;
 
 	mxcore_hw_start(mx);
+	/*
+	 * CTRL.RESET keeps COMPLETED_SEQ, and nothing resets the function between two driver
+	 * instances (no FLR), so an earlier instance may have left it anywhere. Number this
+	 * instance's jobs after it: mxcore_retire_done() must never take a new job for finished.
+	 */
+	mx->hw_seq = mxcore_read_done_seq(mx);
 
 	ret = drm_dev_register(&mx->drm, 0);
 	if (ret) {

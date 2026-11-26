@@ -122,6 +122,7 @@ int mxcore_bo_mmap_offset_ioctl(struct drm_device *drm, void *data, struct drm_f
 /* mxcore_job.c */
 int mxcore_job_init(struct mxcore_dev *mx);
 void mxcore_ring_push(struct mxcore_dev *mx, struct mxcore_job *job);
+u64 mxcore_read_done_seq(struct mxcore_dev *mx);
 void mxcore_signal_jobs(struct list_head *list, int error);
 u32 mxcore_retire_done(struct mxcore_dev *mx);
 void mxcore_fail_inflight(struct mxcore_dev *mx, int error);

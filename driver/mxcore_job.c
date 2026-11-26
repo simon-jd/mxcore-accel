@@ -90,7 +90,7 @@ void mxcore_ring_push(struct mxcore_dev *mx, struct mxcore_job *job)
 	mx_wr(mx, MXCORE_RING_TAIL, mx->tail);
 }
 
-static u64 mxcore_read_done_seq(struct mxcore_dev *mx)
+u64 mxcore_read_done_seq(struct mxcore_dev *mx)
 {
 	u32 hi, lo, hi2;
 
