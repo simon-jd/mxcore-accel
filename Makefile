@@ -17,6 +17,7 @@ host-test: $(HOSTB)/test_mxdot_ref $(HOSTB)/mxdot_tool
 	scripts/test-pins.sh
 	scripts/test-build-qemu.sh
 	scripts/test-guest-list.sh
+	scripts/check-kernel-style.sh
 
 # The RTL backend against our sample vectors and every H1 vector line at the pinned H1 commit.
 # The vector list is a plain assignment so that a failing h1-vectors.sh fails the recipe.
