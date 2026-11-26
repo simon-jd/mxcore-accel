@@ -53,10 +53,13 @@ Range over the KASAN-kernel runs of 2026-11-25 (R0, R1, R2, R3 in [runs.md](runs
 0.4–2.8 ms RTL; `max` first run 372–757 ms C, 9,038–10,451 ms RTL (17–20 extensions); `max` after the stress
 338–786 ms C, 9,100–10,345 ms RTL. At a few ms, `small` is mostly scheduling noise on a loaded host.
 
-The small case is dominated by the device's fixed virtual-time cost (1 µs + 2 ns per block) and the interrupt
-path. For the max case the RTL backend costs about 1.1–1.25 µs per block. On the host, `mxdot_tool --rtl` (`make rtl-test`)
-costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle) and 1.7–2.7 µs per isolated call
-(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25 (streamed / isolated):
+The device's own cost for the small case is tiny: 1 µs + 32 × 2 ns ≈ 1.1 µs of virtual time, and with RTL 32 blocks
+at the host rates below add well under 0.1 ms. The measured 0.4–2.8 ms is the guest software path around it: the
+submit ioctl, `drm_sched` handing the job to `run_job`, the doorbell, the MSI-X interrupt and the driver's IRQ thread,
+and the waiter waking up. For the max case the RTL backend costs about 1.1–1.25 µs per block. On the host,
+`mxdot_tool --rtl` (`make rtl-test`) costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle)
+and 1.7–2.7 µs per isolated call (latency 2 plus handshake), depending on host load. Measured values on 2026-11-25
+(streamed / isolated):
 1,012 / 2,183 ns in R0 (`out/rtl-test-fix-wt.log`), 1,180 / 2,591 ns in R1, 955 / 1,766 ns in R2
 (`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not
 a full regression), 920 / 1,706 ns on a less loaded host (`out/rtl-test-3e73790.log`).
@@ -66,8 +69,8 @@ with C and 2,434 with RTL in R2; 8 and 9 resets (range over the day: 5,247–7,9
 
 ## What the RTL speed forced
 
-At 9–10 s (in the run above) the max GEMM is far past the driver's 500 ms job timeout. Two changes make that work without
-weakening hang detection:
+At 10.3–10.5 s in the run above (9.0–10.5 s over R0–R3) the max GEMM is far past the driver's 500 ms job timeout.
+Two changes make that work without weakening hang detection:
 
 1. **Device.** RTL computation runs on the `mxcore-rtl` worker thread, so guest MMIO and the vCPUs keep running.
    A new `PROGRESS` register (0x03C) counts blocks computed, and error code 5 reports a model that stops moving.
