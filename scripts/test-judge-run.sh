@@ -46,4 +46,20 @@ expect fail test-failed 'MXCORE-TEST: FAIL test_4.sh' 0 13
 serial timeout-no-verdict 3 ''
 expect fail timeout-no-verdict 'run-vm: timeout' 124 13
 
+# A PASS line is not enough: every test asked for must have run, at least one, and QEMU must have exited 0.
+serial missing-test 12 'MXCORE-TEST: PASS'
+expect fail missing-test '12 of 13 tests ok' 0 13
+
+serial zero-tests 0 'MXCORE-TEST: PASS'
+expect fail zero-tests '0 of 13 tests ok' 0 13
+
+serial zero-expected 0 'MXCORE-TEST: PASS'
+expect fail zero-expected 'no test ran' 0 0
+
+serial qemu-crash 13 'MXCORE-TEST: PASS'
+expect fail qemu-crash 'qemu rc=134' 134 13
+
+serial timeout-after-pass 13 'MXCORE-TEST: PASS'
+expect fail timeout-after-pass 'run-vm: timeout' 124 13
+
 if [ $fail = 0 ]; then echo "test-judge-run: PASS"; else echo "test-judge-run: FAIL"; exit 1; fi
