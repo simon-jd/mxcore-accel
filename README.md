@@ -4,7 +4,7 @@ A PCIe MXFP4 matrix-multiply accelerator modelled in QEMU, an out-of-tree Linux 
 `drm_sched` with timeouts, reset, replay and crash cleanup, and two interchangeable arithmetic backends: our C
 reference and H1's `mx_dot` RTL, Verilated and driven cycle by cycle. A guest process allocates buffers on
 `/dev/accel/accel0`, submits GEMMs (M, N ≤ 256, K ≤ 4096) and gets results bit-exact to the `mx_dot` contract
-(`../contracts/mx_dot.md`).
+([`contracts/mx_dot.md`](contracts/mx_dot.md), a copy of the portfolio-level contract shared with H1).
 
 ## Numbers
 
