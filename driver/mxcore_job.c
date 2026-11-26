@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
+#include <linux/wait_bit.h>
 #include <linux/xarray.h>
 
 #include <drm/drm_drv.h>
@@ -58,7 +59,8 @@ static void mxcore_job_free(struct mxcore_job *job)
 	else
 		kfree(job->hw_fence);
 	kfree(job);
-	atomic_dec(&mx->job_count);
+	if (atomic_dec_and_test(&mx->job_count))
+		wake_up_var(&mx->job_count);
 }
 
 /*
@@ -194,7 +196,15 @@ static const struct drm_sched_backend_ops mxcore_sched_ops = {
 
 static void mxcore_sched_fini(struct drm_device *drm, void *arg)
 {
-	drm_sched_fini(&to_mxcore(drm)->sched);
+	struct mxcore_dev *mx = to_mxcore(drm);
+
+	drm_sched_fini(&mx->sched);
+	/*
+	 * Jobs of a killed process that were still queued in its entity are freed later, from
+	 * system_wq, through our free_job (drm_sched_entity_kill). They use mx, mx->sched and
+	 * this module's code, so neither may go away before the last of them is freed.
+	 */
+	wait_var_event(&mx->job_count, !atomic_read(&mx->job_count));
 }
 
 int mxcore_job_init(struct mxcore_dev *mx)
