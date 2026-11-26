@@ -110,14 +110,25 @@ Descriptor (64 bytes): `u64 a_addr, u64 b_addr, u64 c_addr, u32 m, u32 n, u32 k,
 ## Tests
 
 `scripts/run-qtests.sh` runs `tests/qtest/mxcore-accel-test` in the devbox. With
-`MXCORE_QTEST_BACKEND=rtl` it uses the RTL backend: `wait_seq` then also waits up to 10 s in real time, and
-`fault_hooks` is skipped because it relies on exact virtual-clock timing. It has six cases:
+`MXCORE_QTEST_BACKEND=rtl` it uses the RTL backend: `wait_until` then also waits up to 10 s in real time, and
+`fault_hooks` is skipped because it relies on exact virtual-clock timing. It has twelve cases (eleven with the RTL
+backend):
 
 - `ids_and_defaults`
 - `single_gemm`
 - `ring_wraparound`
 - `bad_descriptor`, which covers every size limit, a DMA fault and a bad RING_SIZE
-- `reset_clears`
+- `reset_clears`, which resets queued work held by `x-fault-stall` before it starts
+- `self_dma`: C points at the device's own CTRL register with a C word that has CTRL.RESET set; expects error 2,
+  CTRL unchanged and no completion
+- `ring_shrunk`: RING_SIZE shrunk from 8 to 4 while HEAD is 5; expects error 4 and no fetch from slot 5
+- `ring_checks`: a ring that wraps past 2^64, a misaligned base, TAIL ≥ RING_SIZE and RING_SIZE > 256 each give
+  error 4
+- `reset_inflight`: CTRL.RESET while the completion timer is pending and while a computed completion is held by
+  `x-fault-stall`; C is never written and COMPLETED_SEQ does not move; COMPLETED_SEQ survives CTRL.RESET after a
+  completion
+- `stall_release`: clearing `x-fault-stall` completes a held descriptor without the virtual clock moving
+- `irq_unmask_pending`: unmasking a pending DONE or ERROR sends the MSI-X at once
 - `fault_hooks`, which covers the delay, drop-irq and stall hooks plus a masked interrupt
 
 Expected C values come from `mxdot_ref` + `fp32_add_rne`.

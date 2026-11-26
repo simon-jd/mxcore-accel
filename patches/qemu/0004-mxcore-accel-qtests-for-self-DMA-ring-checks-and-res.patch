@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mxcore-dev <dev@localhost>
+Date: Wed, 25 Nov 2026 19:33:20 -0800
+Subject: [PATCH] mxcore-accel: qtests for self-DMA, ring checks and reset of
+ in-flight work
+
+New cases, all run with backend=c and backend=rtl:
+- self_dma: C points at the device's own CTRL register and C[0] =
+  0x49800002 has CTRL.RESET set. Expects error 2, CTRL unchanged and the
+  descriptor not completed.
+- ring_shrunk: RING_SIZE shrunk from 8 to 4 while HEAD is 5. Expects
+  error 4, not a fetch from slot 5.
+- ring_checks: a ring whose end wraps past 2^64, a misaligned base,
+  TAIL >= RING_SIZE and RING_SIZE > 256 all give error 4.
+- reset_inflight: CTRL.RESET while the completion timer is pending and
+  while x-fault-stall holds a computed completion: C is never written,
+  COMPLETED_SEQ does not move, HEAD/TAIL are 0. COMPLETED_SEQ (both
+  halves) survives CTRL.RESET after a completion.
+- stall_release: clearing x-fault-stall completes a held descriptor
+  without the virtual clock moving.
+- irq_unmask_pending: unmasking a pending DONE or ERROR sends the MSI-X.
+
+wait_seq becomes wait_until with a condition callback.
+---
+ tests/qtest/mxcore-accel-test.c |  334 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 329 insertions(+), 5 deletions(-)
+
+diff --git a/tests/qtest/mxcore-accel-test.c b/tests/qtest/mxcore-accel-test.c
+index 4611e1e..9b43d1f 100644
+--- a/tests/qtest/mxcore-accel-test.c
++++ b/tests/qtest/mxcore-accel-test.c
+@@ -114,17 +114,17 @@ static void put_desc(Mx *m, uint32_t idx, uint64_t a, uint64_t b, uint64_t c,
+ }
+ 
+ /*
+- * Step the virtual clock until COMPLETED_SEQ reaches seq (or give up). The RTL backend computes
+- * on a worker thread in real time, so with it keep stepping (and sleeping) for up to 10 s of
+- * real time after max_ns of virtual time.
++ * Step the virtual clock until done(m, arg) holds (or give up). The RTL backend computes on a
++ * worker thread in real time, so with it keep stepping (and sleeping) for up to 10 s of real
++ * time after max_ns of virtual time.
+  */
+-static bool wait_seq(Mx *m, uint64_t seq, int64_t max_ns)
++static bool wait_until(Mx *m, bool (*done)(Mx *m, uint64_t arg), uint64_t arg, int64_t max_ns)
+ {
+     int64_t real_end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+ 
+     for (int64_t t = 0; t <= max_ns || (backend_rtl() && g_get_monotonic_time() < real_end);
+          t += 100000) {
+-        if (done_seq(m) >= seq) {
++        if (done(m, arg)) {
+             return true;
+         }
+         qtest_clock_step(m->qts, 100000);
+@@ -132,9 +132,65 @@ static bool wait_seq(Mx *m, uint64_t seq, int64_t max_ns)
+             g_usleep(1000);
+         }
+     }
++    return done(m, arg);
++}
++
++static bool seq_reached(Mx *m, uint64_t seq)
++{
+     return done_seq(m) >= seq;
+ }
+ 
++static bool error_or_seq(Mx *m, uint64_t seq)
++{
++    return rd(m, MX_ERROR_CODE) != ERR_NONE || done_seq(m) >= seq;
++}
++
++/* Step the virtual clock until COMPLETED_SEQ reaches seq (or give up). */
++static bool wait_seq(Mx *m, uint64_t seq, int64_t max_ns)
++{
++    return wait_until(m, seq_reached, seq, max_ns);
++}
++
++/* Poll for up to 2 s of real time without moving the virtual clock. */
++static bool wait_seq_clock_stopped(Mx *m, uint64_t seq)
++{
++    int64_t real_end = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
++
++    while (done_seq(m) < seq && g_get_monotonic_time() < real_end) {
++        g_usleep(1000);
++    }
++    return done_seq(m) >= seq;
++}
++
++/*
++ * Wait until PROGRESS has reached target, i.e. the descriptor in flight has been computed
++ * (inline with backend=c, on the worker thread with backend=rtl), without moving the clock.
++ */
++static void wait_computed(Mx *m, uint32_t target)
++{
++    int64_t real_end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
++
++    while (rd(m, MX_PROGRESS) < target && g_get_monotonic_time() < real_end) {
++        g_usleep(1000);
++    }
++    g_assert_cmpuint(rd(m, MX_PROGRESS), >=, target);
++    if (backend_rtl()) {
++        g_usleep(20 * 1000);    /* the worker hands the result back through a bottom half */
++    }
++}
++
++/*
++ * Let 100 ms of virtual time pass when nothing is expected to happen. With the RTL worker
++ * thread, first give a cancelled computation 50 ms of real time to finish and be discarded.
++ */
++static void let_time_pass(Mx *m)
++{
++    if (backend_rtl()) {
++        g_usleep(50 * 1000);
++    }
++    qtest_clock_step(m->qts, 100 * 1000 * 1000);
++}
++
+ static uint64_t rng_state = 0x123456789abcdefull;
+ static uint64_t rng(void)
+ {
+@@ -393,6 +449,268 @@ static void test_reset_clears(void)
+     mx_stop(&m);
+ }
+ 
++/* After CTRL.RESET and a sane ring, a good descriptor completes with the right C. */
++static void check_recovers(Mx *m, uint32_t ring_size)
++{
++    wr(m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    ring_setup(m, ring_size);
++    g_autofree uint32_t *want = load_case(m, A_GPA, B_GPA, 2, 2, 64);
++    uint64_t seq = done_seq(m) + 1;
++    fill_c(m, C_GPA, 2, 2, 0xA5);
++    put_desc(m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, seq);
++    wr(m, MX_RING_TAIL, 1);
++    g_assert_true(wait_seq(m, seq, 10 * 1000 * 1000));
++    assert_c(m, C_GPA, want, 2, 2);
++    g_assert_cmphex(rd(m, MX_STATUS) & STATUS_ERROR, ==, 0);
++}
++
++/*
++ * C pointed at the device's own CTRL register (BAR0). C[0] = 2^20 + 2^-2 = 0x49800002 has
++ * bit 1 (CTRL.RESET) set. The device's own DMA must not reach its registers: the C write is
++ * a DMA fault (error 2), CTRL keeps its value, and the descriptor is not completed.
++ */
++static void test_self_dma(void)
++{
++    Mx m;
++    const uint32_t M = 1, N = 2, K = 64;
++    uint8_t a[1 * 2 * BLOCK_SLOT] = {0}, b[2 * 2 * BLOCK_SLOT] = {0};
++
++    mx_start(&m, NULL);
++    g_assert_false(m.bar.is_io);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    /*
++     * Row 0 of A and columns 0 and 1 of B: element 0 of each block is 1.0 (code 0x2), the rest
++     * 0; block 0 has scale 2^10 (137), block 1 scale 2^-1 (126). Block results 2^20 and 2^-2.
++     */
++    for (int v = 0; v < 3; v++) {
++        uint8_t *blocks = v == 0 ? a : b + (v - 1) * 2 * BLOCK_SLOT;
++        blocks[0] = 0x2;
++        blocks[16] = 137;
++        blocks[BLOCK_SLOT] = 0x2;
++        blocks[BLOCK_SLOT + 16] = 126;
++    }
++    g_autofree uint32_t *want = expected_c(a, b, M, N, K);
++    g_assert_cmphex(want[0], ==, 0x49800002);
++    g_assert_cmphex(want[1], ==, 0x49800002);
++    qtest_memwrite(m.qts, A_GPA, a, sizeof(a));
++    qtest_memwrite(m.qts, B_GPA, b, sizeof(b));
++
++    put_desc(&m, 0, A_GPA, B_GPA, m.bar.addr + MX_CTRL, M, N, K, 1);
++    wr(&m, MX_RING_TAIL, 1);
++    g_assert_true(wait_until(&m, error_or_seq, 1, 10 * 1000 * 1000));
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_DMA);
++    g_assert_cmphex(rd(&m, MX_STATUS) & STATUS_ERROR, ==, STATUS_ERROR);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_ERROR);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_CTRL), ==, CTRL_ENABLE);
++    g_assert_true(msi_fired(&m));
++    /* Nothing happens later either. */
++    let_time_pass(&m);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++
++    check_recovers(&m, 4);
++    mx_stop(&m);
++}
++
++/*
++ * RING_SIZE shrunk without CTRL.RESET while HEAD is past the new size: the device must
++ * report a misconfigured ring (error 4), not fetch a descriptor outside the ring.
++ */
++static void test_ring_shrunk(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 8);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++    for (uint32_t i = 0; i < 5; i++) {
++        put_desc(&m, i, A_GPA, B_GPA, C_GPA + i * 0x1000, 2, 2, 64, i + 1);
++    }
++    wr(&m, MX_RING_TAIL, 5);
++    g_assert_true(wait_seq(&m, 5, 10 * 1000 * 1000));
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 5);
++    assert_c(&m, C_GPA + 4 * 0x1000, want, 2, 2);
++    wr(&m, MX_IRQ_STATUS, IRQ_DONE);
++    msi_fired(&m);              /* consume the DONE interrupt */
++
++    wr(&m, MX_RING_SIZE, 4);
++    fill_c(&m, C_GPA + 5 * 0x1000, 2, 2, 0xA5);
++    put_desc(&m, 5, A_GPA, B_GPA, C_GPA + 5 * 0x1000, 2, 2, 64, 6);
++    wr(&m, MX_RING_TAIL, 2);    /* (5 + 1) % 4 */
++    g_assert_true(wait_until(&m, error_or_seq, 6, 10 * 1000 * 1000));
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_RING);
++    g_assert_cmphex(rd(&m, MX_STATUS) & STATUS_ERROR, ==, STATUS_ERROR);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_ERROR);
++    g_assert_true(msi_fired(&m));
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 5);
++    g_assert_cmpuint(done_seq(&m), ==, 5);
++    g_assert_true(c_is_pattern(&m, C_GPA + 5 * 0x1000, 2, 2, 0xA5));
++
++    check_recovers(&m, 4);
++    mx_stop(&m);
++}
++
++static void check_ring_error(Mx *m, uint64_t base, uint32_t size, uint32_t tail)
++{
++    wr(m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    wr(m, MX_RING_BASE_LO, (uint32_t)base);
++    wr(m, MX_RING_BASE_HI, (uint32_t)(base >> 32));
++    wr(m, MX_RING_SIZE, size);
++    wr(m, MX_RING_TAIL, tail);
++    qtest_clock_step(m->qts, 1000000);
++    g_assert_cmphex(rd(m, MX_ERROR_CODE), ==, ERR_RING);
++    g_assert_cmphex(rd(m, MX_STATUS) & STATUS_ERROR, ==, STATUS_ERROR);
++    g_assert_cmphex(rd(m, MX_RING_HEAD), ==, 0);
++    g_assert_cmpuint(done_seq(m), ==, 0);
++    g_assert_true(msi_fired(m));
++}
++
++/* Every RING_* misconfiguration gives error 4 before any descriptor is fetched. */
++static void test_ring_checks(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    check_ring_error(&m, 0xffffffffffffffc0ull, 2, 1);  /* base + size * 64 wraps */
++    check_ring_error(&m, RING_GPA + 32, 4, 1);          /* base not 64-byte aligned */
++    check_ring_error(&m, RING_GPA, 4, 4);               /* TAIL >= RING_SIZE */
++    check_ring_error(&m, RING_GPA, 512, 1);             /* RING_SIZE > 256 */
++    check_recovers(&m, 256);
++    mx_stop(&m);
++}
++
++/*
++ * CTRL.RESET with work in flight: once while the completion timer is pending, once while a
++ * finished computation is held by x-fault-stall. C is never written, COMPLETED_SEQ does not
++ * move, HEAD/TAIL are 0. Then COMPLETED_SEQ survives CTRL.RESET after a completion.
++ */
++static void test_reset_inflight(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++    fill_c(&m, C_GPA, 2, 2, 0xA5);
++    fill_c(&m, C_GPA + 0x1000, 2, 2, 0xA5);
++
++    /* Completion timer pending */
++    set_fault(&m, "x-fault-delay-ms", "50");
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    wr(&m, MX_RING_TAIL, 1);
++    qtest_clock_step(m.qts, 10 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, STATUS_BUSY);
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, 0);
++    set_fault(&m, "x-fault-delay-ms", "0");
++    let_time_pass(&m);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_true(c_is_pattern(&m, C_GPA, 2, 2, 0xA5));
++
++    /* Completion held: x-fault-stall set after the doorbell, after the compute */
++    uint32_t progress = rd(&m, MX_PROGRESS);
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA + 0x1000, 2, 2, 64, 2);
++    wr(&m, MX_RING_TAIL, 1);
++    wait_computed(&m, progress + 2 * 2 * 2);
++    set_fault(&m, "x-fault-stall", "true");
++    qtest_clock_step(m.qts, 10 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, STATUS_BUSY);
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 0);
++    g_assert_cmphex(rd(&m, MX_STATUS), ==, 0);
++    set_fault(&m, "x-fault-stall", "false");
++    let_time_pass(&m);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_true(c_is_pattern(&m, C_GPA, 2, 2, 0xA5));
++    g_assert_true(c_is_pattern(&m, C_GPA + 0x1000, 2, 2, 0xA5));
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
++
++    /* COMPLETED_SEQ (both halves) is kept across CTRL.RESET */
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA + 0x2000, 2, 2, 64, 0x100000003ull);
++    wr(&m, MX_RING_TAIL, 1);
++    g_assert_true(wait_seq(&m, 0x100000003ull, 10 * 1000 * 1000));
++    assert_c(&m, C_GPA + 0x2000, want, 2, 2);
++    wr(&m, MX_CTRL, CTRL_ENABLE | CTRL_RESET);
++    g_assert_cmpuint(done_seq(&m), ==, 0x100000003ull);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_TAIL), ==, 0);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, 0);
++    mx_stop(&m);
++}
++
++/* Clearing x-fault-stall releases a held completion at once, without the clock moving. */
++static void test_stall_release(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++    fill_c(&m, C_GPA, 2, 2, 0xA5);
++
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    wr(&m, MX_RING_TAIL, 1);
++    wait_computed(&m, 2 * 2 * 2);
++    set_fault(&m, "x-fault-stall", "true");
++    qtest_clock_step(m.qts, 10 * 1000 * 1000);
++    g_assert_cmpuint(done_seq(&m), ==, 0);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 0);
++    g_assert_true(c_is_pattern(&m, C_GPA, 2, 2, 0xA5));
++    g_assert_false(msi_fired(&m));
++
++    set_fault(&m, "x-fault-stall", "false");
++    g_assert_true(wait_seq_clock_stopped(&m, 1));
++    assert_c(&m, C_GPA, want, 2, 2);
++    g_assert_cmphex(rd(&m, MX_RING_HEAD), ==, 1);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_DONE);
++    g_assert_true(msi_fired(&m));
++    mx_stop(&m);
++}
++
++/* Unmasking an interrupt that is already pending sends the MSI-X at once. */
++static void test_irq_unmask_pending(void)
++{
++    Mx m;
++    mx_start(&m, NULL);
++    msix_setup(&m);
++    ring_setup(&m, 4);
++    wr(&m, MX_IRQ_MASK, 0);
++    g_autofree uint32_t *want = load_case(&m, A_GPA, B_GPA, 2, 2, 64);
++
++    put_desc(&m, 0, A_GPA, B_GPA, C_GPA, 2, 2, 64, 1);
++    wr(&m, MX_RING_TAIL, 1);
++    g_assert_true(wait_seq(&m, 1, 10 * 1000 * 1000));
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_DONE);
++    g_assert_false(msi_fired(&m));
++    wr(&m, MX_IRQ_MASK, IRQ_ERROR);         /* a bit that is not pending: no MSI */
++    g_assert_false(msi_fired(&m));
++    wr(&m, MX_IRQ_MASK, IRQ_DONE | IRQ_ERROR);
++    g_assert_true(msi_fired(&m));
++    wr(&m, MX_IRQ_STATUS, IRQ_DONE);
++
++    /* The same for ERROR (M = 0 is a bad size) */
++    wr(&m, MX_IRQ_MASK, 0);
++    put_desc(&m, 1, A_GPA, B_GPA, C_GPA, 0, 2, 64, 2);
++    wr(&m, MX_RING_TAIL, 2);
++    qtest_clock_step(m.qts, 1000000);
++    g_assert_cmphex(rd(&m, MX_ERROR_CODE), ==, ERR_BAD_SIZE);
++    g_assert_cmphex(rd(&m, MX_IRQ_STATUS), ==, IRQ_ERROR);
++    g_assert_false(msi_fired(&m));
++    wr(&m, MX_IRQ_MASK, IRQ_ERROR);
++    g_assert_true(msi_fired(&m));
++    mx_stop(&m);
++}
++
+ static void test_fault_hooks(void)
+ {
+     Mx m;
+@@ -453,6 +771,12 @@ int main(int argc, char **argv)
+     qtest_add_func("/mxcore-accel/ring_wraparound", test_ring_wraparound);
+     qtest_add_func("/mxcore-accel/bad_descriptor", test_bad_descriptor);
+     qtest_add_func("/mxcore-accel/reset_clears", test_reset_clears);
++    qtest_add_func("/mxcore-accel/self_dma", test_self_dma);
++    qtest_add_func("/mxcore-accel/ring_shrunk", test_ring_shrunk);
++    qtest_add_func("/mxcore-accel/ring_checks", test_ring_checks);
++    qtest_add_func("/mxcore-accel/reset_inflight", test_reset_inflight);
++    qtest_add_func("/mxcore-accel/stall_release", test_stall_release);
++    qtest_add_func("/mxcore-accel/irq_unmask_pending", test_irq_unmask_pending);
+     /* Exact virtual-clock timing; with the RTL worker thread, completion also depends on real time. */
+     if (!backend_rtl()) {
+         qtest_add_func("/mxcore-accel/fault_hooks", test_fault_hooks);
