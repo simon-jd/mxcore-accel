@@ -10,6 +10,7 @@ host-test: $(HOSTB)/test_mxdot_ref $(HOSTB)/mxdot_tool
 	scripts/test-check-serial.sh
 	scripts/test-guest-kmemleak.sh
 	scripts/test-doc-links.sh
+	scripts/test-fetch-sources.sh
 
 # The RTL backend against our sample vectors and every H1 vector line at the pinned H1 commit.
 RTL_LIB := build/rtl-backend/libmxdot_rtl.so

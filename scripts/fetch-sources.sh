@@ -4,15 +4,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 QEMU_TAG=v10.2.4
+QEMU_COMMIT=3e0bcba1ca7d6607ca49a988d165f052a3a53323
 QEMU_URL=https://gitlab.com/qemu-project/qemu.git
 LINUX_VER=7.3.6
+LINUX_SHA256=8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723
 LINUX_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x
 
 mkdir -p third_party
 cd third_party
 
-# MXCORE_SOURCES=<dir>: take the sources from another checkout's third_party/ instead of the network (QEMU is cloned
-# from that git repository at the pinned tag; the Linux tree, checksum-verified there, is hard-link copied).
+# MXCORE_SOURCES=<dir>: take the sources from another checkout's third_party/ instead of the network. QEMU is cloned
+# from that git repository at the pinned tag; the Linux tarball is copied from there and extracted here. Both are
+# checked against the hashes pinned above, as on the network path, so a cache cannot change what gets built.
 SRC_CACHE="${MXCORE_SOURCES:+$(realpath "$MXCORE_SOURCES")}"
 if [ ! -d qemu/.git ]; then
     if [ -n "$SRC_CACHE" ]; then
@@ -22,25 +25,39 @@ if [ ! -d qemu/.git ]; then
         git clone -q --depth 1 --branch "$QEMU_TAG" "$QEMU_URL" qemu
     fi
 fi
-echo "qemu $QEMU_TAG commit $(git -C qemu rev-parse "$QEMU_TAG^{commit}")"
-
-if [ ! -d "linux-$LINUX_VER" ] && [ -n "$SRC_CACHE" ]; then
-    cp -al "$SRC_CACHE/linux-$LINUX_VER" "linux-$LINUX_VER"
-    cp "$SRC_CACHE/linux-sha256sums.asc" .
-    echo "linux-$LINUX_VER copied from $SRC_CACHE"
+got="$(git -C qemu rev-parse "$QEMU_TAG^{commit}")"
+if [ "$got" != "$QEMU_COMMIT" ]; then
+    echo "qemu $QEMU_TAG is commit $got, not the pinned $QEMU_COMMIT" >&2
+    exit 1
 fi
+echo "qemu $QEMU_TAG commit $got (pinned)"
+
+tarball="linux-$LINUX_VER.tar.xz"
 if [ ! -d "linux-$LINUX_VER" ]; then
-    curl -fsSLO "$LINUX_URL/linux-$LINUX_VER.tar.xz"
-    curl -fsSL "$LINUX_URL/sha256sums.asc" -o linux-sha256sums.asc
-    want="$(awk -v f="linux-$LINUX_VER.tar.xz" '$2==f {print $1}' linux-sha256sums.asc)"
-    got="$(sha256sum "linux-$LINUX_VER.tar.xz" | cut -d' ' -f1)"
-    if [ -z "$want" ] || [ "$want" != "$got" ]; then
-        echo "sha256 mismatch for linux-$LINUX_VER.tar.xz: want '$want' got '$got'" >&2
+    if [ -n "$SRC_CACHE" ]; then
+        if [ ! -f "$SRC_CACHE/$tarball" ]; then
+            echo "no $tarball in $SRC_CACHE (run scripts/fetch-sources.sh in that checkout first)" >&2
+            exit 1
+        fi
+        cp -f "$SRC_CACHE/$tarball" .
+        echo "$tarball copied from $SRC_CACHE"
+    elif [ ! -f "$tarball" ]; then
+        curl -fsSLO "$LINUX_URL/$tarball"
+        curl -fsSL "$LINUX_URL/sha256sums.asc" -o linux-sha256sums.asc
+        want="$(awk -v f="$tarball" '$2==f {print $1}' linux-sha256sums.asc)"
+        if [ "$want" != "$LINUX_SHA256" ]; then
+            echo "sha256sums.asc lists '$want' for $tarball, not the pinned $LINUX_SHA256" >&2
+            exit 1
+        fi
+    fi
+    got="$(sha256sum "$tarball" | cut -d' ' -f1)"
+    if [ "$got" != "$LINUX_SHA256" ]; then
+        echo "sha256 mismatch for $tarball: want $LINUX_SHA256 (pinned) got $got" >&2
+        rm -f "$tarball"
         exit 1
     fi
-    echo "linux-$LINUX_VER.tar.xz sha256 $got (matches sha256sums.asc)"
-    tar -xf "linux-$LINUX_VER.tar.xz"
-    rm -f "linux-$LINUX_VER.tar.xz"
+    echo "$tarball sha256 $got (pinned; the same hash as cdn.kernel.org sha256sums.asc)"
+    tar -xf "$tarball"      # kept (git-ignored) so that other checkouts can use this one as MXCORE_SOURCES
 fi
 ln -sfn "linux-$LINUX_VER" linux
 echo "linux $LINUX_VER ready"
