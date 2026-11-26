@@ -4,6 +4,9 @@
 # Output: build/qemu/qemu-system-x86_64, build/qemu/tests/qtest/mxcore-accel-test (once the patch adds it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ $# -gt 1 ] || { [ $# = 1 ] && [ "$1" != --no-apply ]; }; then
+    echo "usage: scripts/build-qemu.sh [--no-apply]" >&2; exit 2
+fi
 if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/build-qemu.sh "$@"; fi
 
 TAG=v10.2.4

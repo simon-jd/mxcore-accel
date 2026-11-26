@@ -6,6 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [ $# -gt 1 ] || { [ $# = 1 ] && [ "$1" != --clean ]; }; then
+    echo "usage: scripts/check-all.sh [--clean]" >&2; exit 2
+fi
 if [ "${1:-}" = --clean ]; then
     rm -rf build out
 fi

@@ -4,6 +4,10 @@
 # Usage: scripts/build-initramfs.sh [kasan|kcsan]   (default kasan; must match the kernel run-vm boots)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+FLAVOR="${1:-kasan}"
+if [ $# -gt 1 ] || { [ "$FLAVOR" != kasan ] && [ "$FLAVOR" != kcsan ]; }; then
+    echo "usage: scripts/build-initramfs.sh [kasan|kcsan]" >&2; exit 2
+fi
 if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/build-initramfs.sh "$@"; fi
 
 ST=build/initramfs
@@ -15,7 +19,6 @@ chmod 755 "$ST/init"
 cp tests/guest/* "$ST/tests/"
 [ -d build/guest-bin ] && cp build/guest-bin/* "$ST/tests/" 2>/dev/null || true
 [ -d out/cases ] && cp -r out/cases "$ST/tests/cases"
-FLAVOR="${1:-kasan}"
 ls build/driver-$FLAVOR/*.ko >/dev/null 2>&1 && cp build/driver-$FLAVOR/*.ko "$ST/lib/modules/"
 chmod 755 "$ST"/tests/*.sh 2>/dev/null || true
 

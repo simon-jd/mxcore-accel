@@ -5,11 +5,9 @@
 # QEMU exited 0 (the verdict is scripts/judge-run.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# MXCORE_DEVICE overrides the accelerator -device string (default mxcore-accel,id=mx).
-if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then
-    MXCORE_DEVBOX_ARGS="-e MXCORE_DEVICE=${MXCORE_DEVICE:-mxcore-accel,id=mx} -e MXCORE_VM_TIMEOUT=${MXCORE_VM_TIMEOUT:-300}" \
-        exec devbox/run.sh scripts/run-vm.sh "$@"
-fi
+# MXCORE_DEVICE overrides the accelerator -device string (default mxcore-accel,id=mx); MXCORE_VM_TIMEOUT (seconds,
+# default 300), MXCORE_QEMU, MXCORE_SERIAL and MXCORE_QMP override the defaults below. devbox/run.sh passes them in.
+if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/run-vm.sh "$@"; fi
 
 FLAVOR=kasan
 TESTS=""
@@ -24,6 +22,7 @@ while [ $# -gt 0 ]; do
         *) echo "unknown arg $1" >&2; exit 2 ;;
     esac
 done
+case "$FLAVOR" in kasan|kcsan) ;; *) echo "unknown kernel flavor '$FLAVOR' (kasan|kcsan)" >&2; exit 2 ;; esac
 # How many tests the guest is asked to run, split as tests/guest/run-all.sh splits them: the --tests list,
 # or the non-comment lines of tests/guest/list (the copy in the initramfs).
 if [ -n "$TESTS" ]; then

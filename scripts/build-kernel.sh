@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 FLAVOR="${1:-kasan}"
+if [ $# -gt 1 ] || { [ "$FLAVOR" != kasan ] && [ "$FLAVOR" != kcsan ]; }; then
+    echo "usage: scripts/build-kernel.sh [kasan|kcsan]" >&2; exit 2
+fi
 if [ -z "${MXCORE_IN_DEVBOX:-}" ]; then exec devbox/run.sh scripts/build-kernel.sh "$FLAVOR"; fi
 
 SRC=third_party/linux
