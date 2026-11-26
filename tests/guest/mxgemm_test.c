@@ -665,9 +665,12 @@ static void test_reset_waiting(void)
         default: die("waiter %d: unexpected exit %d", i, WEXITSTATUS(ws));
         }
     }
-    /* The reset job fails; the innocent one queued behind it is replayed and must complete, correct, in time. */
-    if (ok != 1 || timedout != 1)
-        die("want 1 ok (replayed) and 1 -ETIMEDOUT (reset), got %d ok, %d -ETIMEDOUT, %d -EIO", ok, timedout, eio);
+    /*
+     * The reset job fails with -EIO (lost), never -ETIMEDOUT, which the uapi reserves for "not finished yet"; the
+     * innocent one queued behind it is replayed and must complete, correct, in time.
+     */
+    if (ok != 1 || eio != 1)
+        die("want 1 ok (replayed) and 1 -EIO (reset), got %d ok, %d -ETIMEDOUT, %d -EIO", ok, timedout, eio);
     expect_quiescent("reset_waiting", bos0);
     printf("reset_waiting: %d ok, %d -ETIMEDOUT, %d -EIO, resets %" PRIu64 " -> %" PRIu64 "\n", ok, timedout,
            eio, resets0, reg("resets"));
@@ -734,8 +737,12 @@ static void test_stall_inflight(void)
     if (!t_reset)
         die("no reset within 40 s of stalling a started job");
     int st = wait_seq(fd, seq, SEC_NS(5));
-    if (st != -ETIMEDOUT)
-        die("stalled job: status %d, want -ETIMEDOUT (%d)", st, -ETIMEDOUT);
+    if (st != -EIO)
+        die("stalled job: status %d, want -EIO (%d)", st, -EIO);
+    /* Later finite WAITs report the failure too, not "not finished yet" (-ETIMEDOUT), so a poll loop ends. */
+    st = wait_seq(fd, seq, MS_NS(10));
+    if (st != -EIO)
+        die("stalled job, WAIT 10 ms after the reset: status %d, want -EIO (%d)", st, -EIO);
     double t_stop = t_moved > t_stall ? t_moved : t_stall;
     double lag = t_reset - t_stop;
     printf("stall_inflight: stall set %.0f ms after submit, PROGRESS last moved at %.0f ms, reset at %.0f ms: "
@@ -1011,10 +1018,14 @@ static void test_stress(void)
            ST_LONG_STALL_US / 1000, drops, delays, resets, lost);
     if (!st->ok)
         die("stress: no job completed");
+    /* The workers wait forever: a job is finished (0) or lost (-EIO), never "not finished yet". */
+    if (st->etimedout)
+        die("stress: %" PRIu64 " infinite WAITs returned -ETIMEDOUT (want 0: a reset job reports -EIO)",
+            st->etimedout);
     /* The faults must actually have gone through the recovery paths, not just failed to hang anything. */
-    if (long_stalls && (!resets || !st->etimedout))
-        die("stress: %d stalls of >= %d ms but resets +%" PRIu64 ", %" PRIu64 " -ETIMEDOUT (want both > 0)",
-            long_stalls, ST_LONG_STALL_US / 1000, resets, st->etimedout);
+    if (long_stalls && (!resets || !st->eio))
+        die("stress: %d stalls of >= %d ms but resets +%" PRIu64 ", %" PRIu64 " -EIO (want both > 0)",
+            long_stalls, ST_LONG_STALL_US / 1000, resets, st->eio);
     if (drops && !lost)
         die("stress: %d irq drop windows but no lost interrupt was recovered", drops);
 
