@@ -1,8 +1,27 @@
-# Fixes for the independent review
+# Fixes for the independent review and its recheck
 
-Review: `docs/review/independent-review.md` (HEAD 664d20a). There is no `docs/review/recheck.md`. Fixes made on
-2026-11-25, one commit per finding (`h3: fix ...`), plus `h3: fix stall_inflight test missing the C backend's short
-in-flight window` (the I1 test rework). Each testable finding got a test that failed before the fix.
+## Round 2: recheck (`docs/review/recheck.md`, HEAD 8429710)
+
+The recheck found no open Critical or Important finding; its only blocker was that the guest/qtest claims had not
+been reproduced. Its six Minor findings were fixed on 2026-11-25, one commit each, and the full regression was then
+re-run from a clean worktree (see "Final regression" at the end). Each testable finding got a test that failed first.
+
+| Finding | Commit subject | Test that failed first | Fix |
+|---|---|---|---|
+| m1 `test_probe.sh` skips kmemleak silently | `h3: fix test_probe skipping kmemleak check silently` | `scripts/test-guest-kmemleak.sh` (now in `make host-test`): failed on `test_probe.sh` and `lib.sh` checking kmemleak themselves, and on `check_kmemleak` not being loadable on its own | `check_kmemleak` moved to `tests/guest/kmemleak.sh` (fails when kmemleak is missing); `lib.sh` and `test_probe.sh` source it. Guest: `probe: kmemleak clean` in all three serial logs |
+| m2 a short pause at the timeout resets a healthy job | `h3: fix brief device pause at the timeout resetting a healthy job` | new guest test `test_pause_at_timeout.sh` (`x-fault-delay-ms 600`: no PROGRESS for ~100 ms past the 500 ms timeout, then the job finishes). Before the fix: `status -110 ... resets +1`, reset at 557 ms (`out/serial-pause-at-timeout-prefix.log`) | the timeout handler polls PROGRESS and completion every 10 ms for up to 200 ms (`MXCORE_PROGRESS_PROBE_MS` 50 -> 200). After: finished at 600 ms, status 0, 0 resets, in all three suites. Cost: a real hang is reset up to 200 ms later; `test_stall_inflight`'s bound moved from 800 to 950 ms (one period + probe + slack; two periods would be >= 1200 ms) and now measures 690-717 ms. Stress resets dropped from 13 to 8-9 per run because stalls shorter than ~700 ms at a timeout now ride through; the ">= 800 ms stall implies a reset" assertion still holds |
+| m3 "H1's final" out of date | `h3: fix versions.md calling the H1 pin H1's final commit` | -- (documentation) | versions.md says H1 moved on to `0236f6b` and that `git -C <H1> diff --stat 3e73790 0236f6b -- rtl/mx_dot.sv vectors/directed.vec vectors/random_s1.vec` is empty (re-run: 0 lines) |
+| m4 host RTL timing differs from the docs | `h3: fix docs numbers after the longer progress probe and host RTL timing as a range` | -- (host-dependent number) | backends.md quotes a range (0.9-1.2 us streamed, 1.7-2.7 us isolated) and lists the three measurements with their logs, including this run's 1,012 / 2,183 ns (`out/rtl-test-fix-wt.log`) |
+| m5 `MXCORE_SOURCES` skipped the Linux checksum | `h3: fix MXCORE_SOURCES copying Linux without checking its hash` | `scripts/test-fetch-sources.sh` (now in `make host-test`, no network): a fake cache with a QEMU tag on the wrong commit and a Linux tarball with the wrong hash; both were accepted | `fetch-sources.sh` pins the QEMU commit and the Linux tarball sha256 and checks both on every path. The cache path now copies the *tarball* and extracts it after checking the hash, instead of hard-linking the extracted tree. The main checkout's tarball was downloaded again from cdn.kernel.org and matched (`8183d475...`). The final run's `out/fix-wt-check/fetch-sources.log`: `qemu v10.2.4 commit 3e0bcba... (pinned)`, `linux-7.3.6.tar.xz sha256 8183d475... (pinned; ...)` |
+| m6 README links a file outside the repo | `h3: fix README linking a contract outside the repository` | `scripts/test-doc-links.sh` (now in `make host-test`): `FAIL README.md: ../contracts/mx_dot.md is outside the repository` | the contract is copied into the repo as `contracts/mx_dot.md` (identical to the portfolio copy); README links it. All in-tree `contracts/mx_dot.md` references now resolve |
+
+No finding was judged wrong.
+
+## Round 1: independent review (`docs/review/independent-review.md`, HEAD 664d20a)
+
+Fixes made on 2026-11-25, one commit per finding (`h3: fix ...`), plus `h3: fix stall_inflight test missing the C
+backend's short in-flight window` (the I1 test rework). Each testable finding got a test that failed before the fix.
+Numbers in this round's text (50 ms probe, ~530 ms stall reset) were superseded by round 2's m2 fix.
 
 | Finding | Commit subject | Test that failed first | Fix |
 |---|---|---|---|
@@ -68,37 +87,36 @@ Changing code for this would only make the counter's name more precise, so no ch
 
 ## Final regression
 
-Run on 2026-11-25 at commit `cf65431` (the last code commit) in a clean detached worktree. Command, from the
-worktree root:
+Run on 2026-11-25 at commit `c43373e` (the last code commit; later commits change only `README.md`, `docs/` and
+`STATUS.md`) in a clean detached worktree, which was removed afterwards (`git worktree remove --force build/fix-wt`;
+`git worktree list` shows only the main checkout). Commands, from the main checkout:
 
 ```
 git worktree add --detach build/fix-wt HEAD
-cd build/fix-wt
-env MXCORE_SOURCES=<main checkout>/third_party scripts/check-all.sh --clean > ../fix-wt-check.log 2>&1
+env MXCORE_SOURCES=<main checkout>/third_party build/fix-wt/scripts/check-all.sh --clean
 ```
 
-`MXCORE_SOURCES` only makes `fetch-sources.sh` copy QEMU v10.2.4 and Linux 7.3.6 from the main checkout instead of
-downloading them again. QEMU is cloned from the main checkout's repository at tag `v10.2.4`. The extracted Linux tree
-is copied as is, so it is not re-checked against `sha256sums.asc` in this run; the main checkout's download was
-checked when it was fetched. The worktree was removed
-afterwards. Its summary is in `out/fix-wt-check.log`, and its serial logs were copied to `out/serial-c-kasan.log`,
-`out/serial-c-kcsan.log`, `out/serial-rtl-kasan.log` and `out/rtl-test-fix-wt.log`.
+`MXCORE_SOURCES` makes `fetch-sources.sh` clone QEMU from the main checkout's repository and copy its Linux tarball
+instead of downloading them; since m5 both are checked against the pinned hashes. Summary in `out/fix-wt-check.log`,
+step logs in `out/fix-wt-check/`, serial logs copied to `out/serial-c-kasan.log`, `out/serial-c-kcsan.log`,
+`out/serial-rtl-kasan.log`, `make rtl-test` output to `out/rtl-test-fix-wt.log`.
 
-**Result: `check-all: PASS`, every step ok:** fetch-sources, devbox, host-test (including `test-check-serial.sh`),
-ref-vs-h1, rtl-backend, rtl-test, qemu, qtest-c, qtest-rtl, both kernels, both driver builds, guest-tests, and the three
-VM suites vm-c-kasan, vm-c-kcsan and vm-rtl-kasan.
+**Result: `check-all: PASS`, all 20 steps ok:** fetch-sources, devbox, host-test, ref-vs-h1, rtl-backend, rtl-test,
+qemu, qtest-c, qtest-rtl, kernel-kasan, kernel-kcsan, driver-kasan, driver-kcsan, guest-tests and, per suite,
+initramfs + vm for c-kasan, c-kcsan and rtl-kasan. Step times add up to about 12 minutes.
 
 | Check | Result |
 |---|---|
-| host-test | `PASS: 6000036 checks, 0 failures`; `test-check-serial` PASS |
-| ref-vs-h1 (H1 `3e73790`) | `checked 101276 mismatches 0` |
-| rtl-test | `checked 101283 mismatches 0`; 2,355 ns isolated / 1,181 ns streamed |
+| host-test | `PASS: 6000036 checks, 0 failures`; sample.vec `checked 7 mismatches 0`; `test-check-serial` 14/14, `test-guest-kmemleak`, `test-doc-links`, `test-fetch-sources` PASS |
+| ref-vs-h1 (H1 `3e73790`) | `checked 101276 mismatches 0 parse-errors 0` |
+| rtl-test | `checked 101283 mismatches 0 parse-errors 0`; 2,183 ns isolated / 1,012 ns streamed |
 | qtests | 6/6 C, 5/5 RTL |
-| guest suites | 12/12 tests ok in each of C/KASAN, C/KCSAN, RTL/KASAN; no splats; no KCSAN reports |
-| `test_stall_inflight` | reset 530 / 528 / 531 ms after the device stopped, 0 extensions |
-| `test_stress_mixed` | C/KASAN: 5,897 ok, 7 stalls >= 800 ms, 13 resets, 10 `-ETIMEDOUT`, 36 lost IRQs; RTL: 2,545 ok, 13 resets, 10 `-ETIMEDOUT`, 32 lost IRQs (the new assertions hold) |
-| max GEMM | bit-exact, 0 resets; C 604.7 / 989.6 ms, RTL 9,813 / 9,160 ms with 17 / 16 timeout extensions |
+| guest suites | 13/13 tests ok in each of C/KASAN, C/KCSAN, RTL/KASAN; `MXCORE-TEST: PASS`; no splats; no `BUG: KCSAN` line; `kmemleak clean` 4x per run (probe, close_queued, kill_inflight, stress) |
+| `test_pause_at_timeout` | finished at 600 ms, status 0, 0 resets (all three) |
+| `test_stall_inflight` | reset 713 / 690 / 717 ms after the device stopped, 0 extensions |
+| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 723 / 727 / 724 ms, replayed job ok 4 / 14 / 10 ms later |
+| `test_stress_mixed` | C/KASAN 7,938 ok, 7 stalls >= 800 ms, 8 resets, 7 `-ETIMEDOUT`, 38 lost IRQs; C/KCSAN 7,116 ok, 9 resets, 39 lost; RTL 2,704 ok, 9 resets, 7 `-ETIMEDOUT`, 36 lost IRQs |
+| max GEMM | bit-exact, 0 resets; C 372.2 / 338.2 ms, RTL 9,037.7 / 9,100.0 ms with 17 / 17 timeout extensions |
 
-The host's load average was about 35 during the run (other work on the machine), so the wall times are slower than
-on an idle host. README and `docs/results/` now quote this run and say so. The commits after `cf65431` change only
-documentation (`README.md`, `docs/`, `STATUS.md`).
+The host was shared with other work (load average 14-25 by `uptime` right after the run), so wall times differ from
+round 1's run; README and `docs/results/` now quote this run and its command.
