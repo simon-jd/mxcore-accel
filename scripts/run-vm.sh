@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot the test guest under KVM and judge the run from the serial log.
 # Usage: scripts/run-vm.sh [--kernel kasan|kcsan] [--tests a,b] [--append "..."] [--qemu-args ARGS...]
-# Exit 0 only if out/serial.log has "MXCORE-TEST: PASS" and no kernel splat.
+# Exit 0 only if out/serial.log has "MXCORE-TEST: PASS" and no kernel splat (the verdict is scripts/judge-run.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # MXCORE_DEVICE overrides the accelerator -device string (default mxcore-accel,id=mx).
@@ -23,6 +23,13 @@ while [ $# -gt 0 ]; do
         *) echo "unknown arg $1" >&2; exit 2 ;;
     esac
 done
+# How many tests the guest is asked to run, split as tests/guest/run-all.sh splits them: the --tests list,
+# or the non-comment lines of tests/guest/list (the copy in the initramfs).
+if [ -n "$TESTS" ]; then
+    NTESTS=$(( $(printf '%s\n' "${TESTS//,/ }" | wc -w) ))
+else
+    NTESTS=$(( $({ grep -v '^#' tests/guest/list || true; } | wc -w) ))
+fi
 
 QEMU="${MXCORE_QEMU:-build/qemu/qemu-system-x86_64}"
 KERNEL=build/linux-$FLAVOR/arch/x86/boot/bzImage
@@ -54,12 +61,4 @@ kill "$bridge" 2>/dev/null
 wait "$bridge" 2>/dev/null
 set -e
 
-splat=0
-scripts/check-serial.sh "$SERIAL" || splat=1
-if [ $qrc -eq 124 ]; then echo "run-vm: timeout"; fi
-[ $splat = 0 ] || exit 1
-if grep -q '^MXCORE-TEST: PASS' "$SERIAL"; then
-    echo "run-vm: PASS"; exit 0
-fi
-echo "run-vm: $(grep -a '^MXCORE-TEST' "$SERIAL" || echo 'no verdict') (qemu rc=$qrc)"
-exit 1
+exec scripts/judge-run.sh "$SERIAL" "$qrc" "$NTESTS"
