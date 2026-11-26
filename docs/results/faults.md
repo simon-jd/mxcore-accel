@@ -21,7 +21,7 @@ does this:
      also checks whether the job finished; if neither happens within the window, the handler resets. A job that
      made progress and then stalled is therefore reset at the first timeout after it stopped (`test_stall_inflight`).
      Until the review fix, the handler compared against a value saved in `run_job`, which gave such a job one extra
-     period. The window was 50 ms until the recheck (m2): a backend thread the host deschedules for longer than that
+     period. The window was 50 ms until the round-1 recheck (m2): a backend thread the host deschedules for longer than that
      right at a timeout, or a job that finishes ~100 ms after it, was reset although healthy (`test_pause_at_timeout`
      failed: `out/serial-pause-at-timeout-prefix.log`, reset at 557 ms, `-ETIMEDOUT`). A real hang now costs up to
      200 ms more before the reset. debugfs also counts every handler entry (`timeout_calls`) and every job that

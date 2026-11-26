@@ -11,9 +11,9 @@ Runs on 2026-11-25, all from a clean detached worktree with
 | Run | Commit | Load average | Where the lines are |
 |---|---|---|---|
 | R0, round-1 recheck fixes | `c43373e` | 14-25 | below |
-| R1, round-2 recheck | `ebfb339` | 27-32 | `docs/review/recheck.md`, "Reproduction table" (that run used network sources; its C/KCSAN run 1 failed on the KCSAN filter, recheck I-1) |
+| R1, round-2 recheck | `ebfb339` | 27-32 | `docs/review/recheck-round2.md`, "Reproduction table" (that run used network sources; its C/KCSAN run 1 failed on the KCSAN filter, round-2 recheck I-1) |
 | R2, round-2 fixes, data run | `4533804` | ~35 | below |
-| R3, round-2 fixes, final | `bf715ae` | 29-39 | below (its C/KCSAN run had the core-IRQ KCSAN report of recheck I-1 again, with the idle task interrupted; classified `other`) |
+| R3, round-2 fixes, final | `bf715ae` | 29-39 | below (its C/KCSAN run had the core-IRQ KCSAN report of round-2 recheck I-1 again, with the idle task interrupted; classified `other`) |
 
 Ranges quoted in README and `docs/results/` are min-max over R0-R3 (R1's values as the recheck reported them).
 

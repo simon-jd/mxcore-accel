@@ -1,6 +1,6 @@
 # Fixes for the independent review and its recheck
 
-## Round 3: recheck round 2 (`docs/review/recheck.md`, HEAD ebfb339)
+## Round 3: recheck round 2 (`docs/review/recheck-round2.md`, HEAD ebfb339)
 
 Verdict was NOT-READY on one Important finding (I-1) plus four Minor ones. All five were fixed on 2026-11-25, one
 commit each; none was judged wrong. The earlier findings were all marked fixed by that recheck and were not touched.
