@@ -211,7 +211,7 @@ Structure (b):
   kcasn).
 - **RR-m24** (B-7). The RTL backend ABI is declared three times (`rtl-backend/mxdot_rtl.h`, `#define MXDOT_RTL_ABI` in
   the device patch, hand-typed casts in `tests/host/mxdot_tool.c`); a prototype change compiles silently.
-- **RR-m25** (B-8). 67 lines over 100 columns in `driver/` and the uapi header (warnings in patch-mode checkpatch),
+- **RR-m25** (B-8). 62 lines over 100 columns (67 counting each tab as 8 columns; see RR-m38) in `driver/` and the uapi header (warnings in patch-mode checkpatch),
   2 `kzalloc_obj` warnings, a mutex without a comment.
 - **RR-m26** (B-10). Pins are duplicated: the QEMU tag in three scripts, the H1 commit scraped from a Markdown table cell
   in two scripts (so `docs/versions.md` is build input), the QOM id `mx` assumed in five places.
@@ -245,7 +245,40 @@ rmmod).
 
 ### Completeness round
 
-(Filled in below when the gap reviewers finish.)
+The completeness pass named six gaps; focused reviews covered them and the same verification applied (19 findings, 15 kept).
+Kept, beyond the items above:
+
+- **RR-I4** (Important; 2 of 3 checks Important). `README.md:37` lists `dma_resv` among what the driver reuses, but
+  the driver never uses it: SUBMIT adds no fence to any reservation object (`git grep -n resv 873cfd1 -- driver include`
+  prints nothing). The first-screen reuse table is a required deliverable (design.md), so the claim must be true.
+- **RR-I5** (Important, 3/3). RR-m5 is under-rated: rmmod itself starts the killed-job chain (`mxcore_remove` →
+  `mxcore_job_cancel_all` signals the ring jobs), and user space controls how long the chain is (any queue deeper than
+  the ring), so the drmm release (`driver/mxcore_job.c:192-195`) races a long chain of `system_wq` frees through our
+  `free_job`. Same fix as RR-m5.
+- **RR-m34** (Minor). Synchronisation is explicit-only (WAIT), but no doc says so: a BO exported with PRIME looks idle
+  to dma-buf poll/sync while a job writing it runs (`include/uapi/drm/mxcore_accel.h:3-8`).
+- **RR-m35** (Minor; checks split Important/Minor). The uapi promises BO_CREATE up to 64 MiB
+  (`include/uapi/drm/mxcore_accel.h:23`, `MXCORE_MAX_BO_SIZE`), but the buffer is one physically contiguous
+  dma-direct allocation capped at `MAX_PAGE_ORDER` (4 MiB) on the reference guest (no CMA, no IOMMU), so every larger
+  size fails with a silent `-ENOMEM`. No GEMM needs more than 1 MiB per operand.
+- **RR-m36** (Minor). BO_CREATE has no per-file or per-device budget: one opener can pin guest RAM in unmovable DMA
+  pages that do not count toward its RSS (`driver/mxcore_gem.c:41-55`). Sibling of RR-m1.
+- **RR-m37** (Minor). No kernel-style or static-analysis step runs anywhere: checkpatch is called by no script, sparse
+  is not in the devbox, and gcc does not check `__le32`, so a dropped `cpu_to_le32()` builds clean
+  (`driver/mxcore_job.c:321-326`).
+- **RR-m38** (Minor). RR-m25's count is wrong: checkpatch measures with tab stops, giving 62 long lines, not 67; and
+  the "0 errors" baseline holds only in `-f` mode (patch mode adds MISSING_SIGN_OFF for these commits).
+- **RR-m39** (Minor). No CI, which design.md lists as a per-repo deliverable, and the deviation is recorded nowhere.
+- **RR-m40** (Minor). The guest kernel has no fault injection (`FAILSLAB`, `FAIL_PAGE_ALLOC`), so no allocation-failure
+  unwind in the driver can be exercised; the obvious `failslab=` run would pass vacuously (GFP_KERNEL is skipped by
+  default).
+- **RR-m41** (Minor; 3/3 Minor). QEMU is built and run without ASan/UBSan/TSan anywhere in the regression
+  (`scripts/build-qemu.sh:38-40`), so host-side memory-safety bugs such as RR-C1 are found only by reading.
+
+Refuted in this round: a second self-MSI reentrancy channel (duplicate of RR-C1, covered by its fix), errored fences
+pinning slab until close (documented limit), the warning that distro sparse checks nothing on 7.3.6 (not a defect in
+H3), and that the planned two-thread run cannot tell a fixed driver from a broken one (true, and acted on: RR-C3 was
+shown with a widened window, see `docs/review/refactor.md`).
 
 ### Open items from recheck round 3 (`docs/review/recheck.md`)
 
