@@ -259,12 +259,20 @@ static void mxcore_file_prune(struct mxcore_file *mf)
 	struct dma_fence *f;
 	unsigned long seq;
 
+	/*
+	 * Under the xarray lock: another thread of this file may prune (or WAIT) at the same
+	 * time, and the table's reference is all that keeps @f alive. xa_for_each() alone
+	 * returns @f after dropping the RCU read lock, so @f could be freed under us.
+	 * dma_fence_put() only schedules an RCU free here, which is fine under a spinlock.
+	 */
+	xa_lock(&mf->fences);
 	xa_for_each(&mf->fences, seq, f) {
-		/* cmpxchg: a concurrent prune from another thread of this file may have taken it */
-		if (dma_fence_is_signaled(f) && !f->error &&
-		    xa_cmpxchg(&mf->fences, seq, f, NULL, 0) == f)
+		if (dma_fence_is_signaled(f) && !f->error) {
+			__xa_erase(&mf->fences, seq);
 			dma_fence_put(f);
+		}
 	}
+	xa_unlock(&mf->fences);
 }
 
 /* Look up @handle and check that [off, off + len) lies inside it. */
