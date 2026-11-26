@@ -214,7 +214,8 @@ static bool mxcore_watchdog_hang_due(struct mxcore_dev *mx, u32 inflight)
 
 static void mxcore_watchdog_arm(struct mxcore_dev *mx, unsigned long delay)
 {
-	mod_delayed_work(system_unbound_wq, &mx->wd_work, delay);
+	/* system_unbound_wq is deprecated; system_dfl_wq is the unbound replacement. */
+	mod_delayed_work(system_dfl_wq, &mx->wd_work, delay);
 }
 
 /*
