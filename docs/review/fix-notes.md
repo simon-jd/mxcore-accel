@@ -1,6 +1,21 @@
 # Fixes for the independent review and its recheck
 
-## Round 2: recheck (`docs/review/recheck.md`, HEAD 8429710)
+## Round 3: recheck round 2 (`docs/review/recheck.md`, HEAD ebfb339)
+
+Verdict was NOT-READY on one Important finding (I-1) plus four Minor ones. All five were fixed on 2026-11-25, one
+commit each; none was judged wrong. The earlier findings were all marked fixed by that recheck and were not touched.
+The full regression was then run twice from a clean worktree: R2 (data run, `4533804`, after the code fixes) and the
+final run (see "Final regression (round 3)" below).
+
+| Finding | Commit subject | Test that failed first | Fix |
+|---|---|---|---|
+| I-1 KCSAN filter blames the driver for a core IRQ race | `h3: fix KCSAN filter blaming the driver for interrupted-context frames` | `scripts/test-check-serial.sh` (in `make host-test`) got the recheck's real report (`__synchronize_hardirq / handle_irq_event`, driver frames only below `asm_common_interrupt`) and an `asm_sysvec_*` variant: both were flagged as ours. A third new case, a report cut off before "Reported by", was not classified at all. Two cases that must still fail (driver frame in the IRQ handler part of the stack, driver frame in the other access's task stack) were added too | `check-serial.sh` skips frames from an interrupt-entry frame to the next access header (`... by task N on cpu M:` / `by interrupt on cpu M:`) and classifies a report that is still open at the end of the log. The recheck's failing log `build/recheck-logs/serial-c-kcsan-run1.log` now gives `other ... __synchronize_hardirq / handle_irq_event` and exit 0. README and `faults.md` now claim "no KCSAN reports in driver, DRM or dma-fence code" and describe this report. `test-check-serial` is 19/19 |
+| m-3 `test_pause_at_timeout` can pass without the timeout firing | `h3: fix pause_at_timeout passing without proof the timeout handler ran` | the test now asserts debugfs `timeout_calls` +1 and `probe_finished` +1. On the old driver it failed (`register timeout_calls not in ...`, `out/serial-m3-prefix.log`). With the counters but the timeout temporarily set to 1000 ms (the vacuous case the recheck described), it failed with `timeout handler ran 0 times ...` (`out/serial-m3-mutant-timeout1000.log`); the old test passed that mutant (603 ms, status 0, resets +0) | the driver counts every `mxcore_timedout_job` entry and every job that finishes during the progress probe, shown in debugfs `mxcore/regs`. After: `timeout handler +1, finished during probe +1` in all three suites of R2 |
+| m-4 little slack in the stress "long stall implies reset" check | `h3: fix little slack in stress long-stall threshold (800 -> 1000 ms)` | none: the failure needs ~100 ms of host descheduling at the wrong moment and cannot be forced deterministically; the recheck saw no failure in 4 runs either | `ST_LONG_STALL_US` 800 -> 1000 ms (500 ms timeout + 200 ms probe + 300 ms slack). With the seeded schedule, 5 of 21 stalls are >= 1000 ms (was 7 >= 800 ms), so the assertion is still exercised: R2 had 8 / 8 / 9 resets with 7-8 `-ETIMEDOUT` per suite |
+| m-1 one-run ranges read like bounds | `h3: fix one-run numbers read as bounds: quote ranges over all runs` | not testable (documentation) | README, `backends.md` and `faults.md` quote min-max over every full regression of the day (R0 `c43373e`, R1 the recheck's `ebfb339`, R2, R3) and say they are observed ranges, not bounds. The single-run tables name their run. Values widened with R1/R2: guilty job 723-763 ms, replay 4-26 ms later, mid-flight stall reset 690-734 ms, stress 8-10 resets / 32-39 lost IRQs, max GEMM C 337-870 ms / RTL 9.0-10.5 s |
+| m-2 cited logs are git-ignored | `h3: fix docs citing git-ignored logs: commit run result lines (docs/results/runs.md)` | not testable (documentation) | new `scripts/summarize-run.sh` prints the result lines of one `check-all.sh` run as Markdown; `docs/results/runs.md` holds them for R0, R2 and R3 plus the key lines of the single-test before/after logs. README says that `out/` stays local and points to runs.md |
+
+## Round 2: recheck (`docs/review/recheck-round1.md`, HEAD 8429710)
 
 The recheck found no open Critical or Important finding; its only blocker was that the guest/qtest claims had not
 been reproduced. Its six Minor findings were fixed on 2026-11-25, one commit each, and the full regression was then
@@ -85,7 +100,7 @@ principle also be counted, but it needs a job to finish within the instant its 5
 completions is counted, and it passes in every suite of the final run below.
 Changing code for this would only make the counter's name more precise, so no change was made.
 
-## Final regression
+## Final regression (round 2)
 
 Run on 2026-11-25 at commit `c43373e` (the last code commit; later commits change only `README.md`, `docs/` and
 `STATUS.md`) in a clean detached worktree, which was removed afterwards (`git worktree remove --force build/fix-wt`;
