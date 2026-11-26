@@ -46,9 +46,10 @@ Range over the KASAN-kernel runs of 2026-11-25 (R0, R1, R2, R3 in [runs.md](runs
 The small case is dominated by the device's fixed virtual-time cost (1 µs + 2 ns per block) and the interrupt
 path. For the max case the RTL backend costs about 1.1–1.25 µs per block. On the host, `mxdot_tool --rtl` (`make rtl-test`)
 costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle) and 1.7–2.7 µs per isolated call
-(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25: 955 / 1,766 ns in R2 (`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 1,012 / 2,183 ns in R0
-(`out/rtl-test-fix-wt.log`), 1,234 / 2,676 ns in the recheck's `make rtl-test`, 920 / 1,706 ns on a less loaded host
-(`out/rtl-test-3e73790.log`).
+(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25 (streamed / isolated):
+1,012 / 2,183 ns in R0 (`out/rtl-test-fix-wt.log`), 1,180 / 2,591 ns in R1, 955 / 1,766 ns in R2
+(`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 1,234 / 2,676 ns in the round-1 recheck's `make rtl-test` (not
+a full regression), 920 / 1,706 ns on a less loaded host (`out/rtl-test-3e73790.log`).
 
 Stress throughput (60 s of mixed jobs with fault injection, same fault schedule for both) was 6,951 jobs completed
 with C and 2,434 with RTL in R2; 8 and 9 resets (range over the day: 5,247–7,938 C, 2,434–2,704 RTL, 8–10 resets).

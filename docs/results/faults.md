@@ -66,7 +66,7 @@ limits are 950 ms for `test_stall_inflight` and the stress assertions described 
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. The host was shared
 with other work (load average 14-39 across those runs), which widens the replay times. Since the round-2 recheck
 (m-4) the stress test counts stalls >= 1000 ms as long (500 ms timeout + 200 ms probe + 300 ms host slack) and
-requires a reset and an `-ETIMEDOUT` when there was one; R0 and R1 used 800 ms (7 long stalls per run).
+requires a reset and an `-ETIMEDOUT` when there was one; R0 and R1 used 800 ms (7 or 8 long stalls per run).
 
 The stress test checks every job that returns status 0 against the C reference, bit for bit. At the end it requires
 that no jobs are in flight, the BO count is back to its starting value, `STATUS` and `ERROR_CODE` are 0, and a
@@ -106,9 +106,9 @@ as `other` and the run passed.
   - If it was innocent, it was replayed and finishes normally.
 - **`-ETIMEDOUT` rather than `-EIO` for a stalled job.** The plan allowed `-EIO` or completion. The driver uses
   `-ETIMEDOUT` for a hang and keeps `-EIO` for errors the device reports, so user space can tell the two apart.
-- **Separate test scripts.** There are five test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
-  `test_stall_inflight.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of one `test_faults.sh`, so each one passes or fails on its
-  own in `tests/guest/list`.
+- **Separate test scripts.** There are six fault test scripts (`test_lost_irq.sh`, `test_reset_while_waiting.sh`,
+  `test_stall_inflight.sh`, `test_pause_at_timeout.sh`, `test_kill_inflight.sh`, `test_stress_mixed.sh`) instead of
+  one `test_faults.sh`, so each one passes or fails on its own in `tests/guest/list`.
 
 ## Limits
 
