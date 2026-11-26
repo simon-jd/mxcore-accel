@@ -54,7 +54,15 @@ if [ ! -d "linux-$LINUX_VER" ]; then
         exit 1
     fi
     echo "$tarball sha256 $got (pinned; the same hash as cdn.kernel.org sha256sums.asc)"
-    tar -xf "$tarball"      # kept (git-ignored) so that other checkouts can use this one as MXCORE_SOURCES
+    # Extract beside the final place and rename once complete: an extraction that stops partway must not leave a
+    # linux-<ver> that the check above takes as ready. The tarball is kept (git-ignored) so that other checkouts
+    # can use this one as MXCORE_SOURCES.
+    tmp="linux-$LINUX_VER.extracting"
+    rm -rf "$tmp"
+    mkdir "$tmp"
+    tar -xf "$tarball" -C "$tmp"
+    mv "$tmp/linux-$LINUX_VER" "linux-$LINUX_VER"
+    rmdir "$tmp"
 fi
 ln -sfn "linux-$LINUX_VER" linux
 echo "linux $LINUX_VER ready"
