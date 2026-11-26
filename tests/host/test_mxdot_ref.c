@@ -38,10 +38,12 @@ static void test_hand_cases(void)
     memset(a, 0, 16); memset(b, 0, 16);
     set_el(a, 0, 1); set_el(a, 1, 2); set_el(b, 0, 1); set_el(b, 1, 2);
     CHECK_EQ("S=5 scales 127/127", mxdot_ref(a, 127, b, 127), 0x3FA00000);
-    // element order: same values in elements 30/31 (high nibbles / last byte)
+    // Element 0 of A is code 1 (q=1) and element 0 of B is code 2 (q=2).
+    // S = 2; scales 127/127 -> V = 2 * 2^-2 = 0.5. Reversing element order, or
+    // swapping nibble order, of only one operand separates the codes, so S = 0.
     memset(a, 0, 16); memset(b, 0, 16);
-    set_el(a, 30, 1); set_el(a, 31, 2); set_el(b, 30, 1); set_el(b, 31, 2);
-    CHECK_EQ("S=5 in elements 30/31", mxdot_ref(a, 127, b, 127), 0x3FA00000);
+    set_el(a, 0, 1); set_el(b, 0, 2);
+    CHECK_EQ("el0 one-sided order", mxdot_ref(a, 127, b, 127), 0x3F000000);
 
     // NaN scale on A, on B (even with all-zero elements)
     CHECK_EQ("NaN scale A", mxdot_ref(a, 0xFF, b, 127), 0x7FC00000);
