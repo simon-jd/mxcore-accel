@@ -59,12 +59,12 @@ in driver, DRM or dma-fence code (this run had no KCSAN reports at all; see the 
 | the 7 phase-1 tests | pass | pass | pass |
 
 That table is one run. Over all full regressions of 2026-11-25 (R0-R3 in runs.md, and the recheck's run R1) the
-values ranged: `test_lost_irq` 501-508 ms; guilty job 723-763 ms, replayed job 4-26 ms after it; `test_stall_inflight`
+values ranged: `test_lost_irq` 501-509 ms; guilty job 723-763 ms, replayed job 4-26 ms after it; `test_stall_inflight`
 690-734 ms; stress 8-10 resets and 32-39 lost IRQs per run. These are observed ranges, not bounds; the tests' own
 limits are 950 ms for `test_stall_inflight` and the stress assertions described below.
 
 The guilty job's time is the 500 ms timeout plus the 200 ms progress probe plus scheduling slack. The host was shared
-with other work (load average 14-37 across those runs), which widens the replay times. Since the round-2 recheck
+with other work (load average 14-39 across those runs), which widens the replay times. Since the round-2 recheck
 (m-4) the stress test counts stalls >= 1000 ms as long (500 ms timeout + 200 ms probe + 300 ms host slack) and
 requires a reset and an `-ETIMEDOUT` when there was one; R0 and R1 used 800 ms (7 long stalls per run).
 
@@ -83,7 +83,9 @@ accesses are in core IRQ/serial code. The driver appeared only below `asm_common
 interrupt happened to land on (`mxcore_wait_ioctl` sleeping in `dma_fence_wait_timeout`), and the old filter wrongly
 counted that as ours. `scripts/check-serial.sh` now ignores frames below an interrupt-entry frame
 (`asm_common_interrupt`, `asm_sysvec_*`); `scripts/test-check-serial.sh` covers this report and the cases that
-must still fail. So the claim is "no KCSAN reports in driver, DRM or dma-fence code", not "no KCSAN reports".
+must still fail. So the claim is "no KCSAN reports in driver, DRM or dma-fence code", not "no KCSAN reports". The same core race
+showed up again in the final round-3 run (R3 in runs.md), that time interrupting the idle task; the filter listed it
+as `other` and the run passed.
 
 ## Where this differs from the plan
 

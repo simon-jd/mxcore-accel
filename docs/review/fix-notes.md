@@ -135,3 +135,38 @@ initramfs + vm for c-kasan, c-kcsan and rtl-kasan. Step times add up to about 12
 
 The host was shared with other work (load average 14-25 by `uptime` right after the run), so wall times differ from
 round 1's run; README and `docs/results/` now quote this run and its command.
+
+## Final regression (round 3)
+
+Run on 2026-11-25 at commit `bf715ae` (all round-3 code, test and doc fixes; later commits change only `README.md`,
+`docs/` and `STATUS.md`, to add this run's numbers) in a clean detached worktree, created fresh for the run and
+removed afterwards (`git worktree remove --force build/fix-wt`, `git worktree prune`; `git worktree list` shows only
+the main checkout). Commands, from the main checkout:
+
+```
+git worktree add --detach build/fix-wt HEAD
+env MXCORE_SOURCES=<main checkout>/third_party build/fix-wt/scripts/check-all.sh --clean > out/wt2-check.log
+mv build/fix-wt/out out/wt2
+scripts/summarize-run.sh out/wt2/check out/wt2 out/wt2-check.log "R3: bf715ae (final)"   # appended to docs/results/runs.md
+```
+
+**Result: `check-all: PASS`, all 20 steps ok** (kernels 196 s / 172 s, guest suites 100 / 100 / 116 s). Full result
+lines: R3 in `docs/results/runs.md`.
+
+| Check | Result |
+|---|---|
+| host-test | `PASS: 6000036 checks, 0 failures`; sample.vec 7 / 0; `test-check-serial` 19/19, `test-guest-kmemleak`, `test-doc-links`, `test-fetch-sources` PASS |
+| ref-vs-h1 (H1 `3e73790`) | `checked 101276 mismatches 0 parse-errors 0` |
+| rtl-test | `checked 101283 mismatches 0 parse-errors 0`; 1,730 ns isolated / 936 ns streamed |
+| qtests | 6/6 C, 5/5 RTL |
+| guest suites | 13/13 ok in each of C/KASAN, C/KCSAN, RTL/KASAN; `MXCORE-TEST: PASS`; no splats; `kmemleak clean` 4x per run |
+| KCSAN | one report, `__synchronize_hardirq / handle_irq_event` (8250 `synchronize_irq` on serial close vs. the UART IRQ, which interrupted the idle task): core IRQ/serial code, listed as `other`, run passed. This is the race of recheck I-1 again, now classified correctly |
+| `test_pause_at_timeout` | 602 / 601 / 601 ms, status 0, resets +0, timeout handler +1, finished during probe +1 |
+| `test_stall_inflight` | 692 / 709 / 713 ms after the device stopped, 0 extensions |
+| `test_reset_while_waiting` | guilty `-ETIMEDOUT` at 744 / 757 / 726 ms, replayed job ok 25 / 6 / 20 ms later |
+| `test_stress_mixed` | C/KASAN 5,741 ok, 8 resets, 34 lost IRQs; C/KCSAN 5,403 / 8 / 36; RTL 2,664 / 9 / 37; 5 stalls >= 1000 ms each, all asserts passed |
+| max GEMM | bit-exact, 0 resets; first run C 757.2 ms (KASAN) / 682.1 ms (KCSAN), RTL 10,069.9 ms with 19 extensions |
+
+Host load average 29-39 by `uptime` right after the run. R3's values were inside the ranges set from R0-R2 except
+`test_lost_irq` 509 ms (range now 501-509), C/KASAN `max` 757 ms and `small` 1.8 ms (`backends.md` ranges widened)
+and RTL/C 13× (README); those docs were updated in the commit after this run.

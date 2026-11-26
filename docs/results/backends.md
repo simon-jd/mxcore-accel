@@ -39,14 +39,14 @@ times below are host-dependent; the line under the table gives the range over al
 | 256×256×4096 (`max`), first run | 8,388,608 | 722.4 ms | 10,451.2 ms (20 timeout extensions) | 14× |
 | 256×256×4096 (`max`), after the 60 s stress | 8,388,608 | 356.1 ms | 10,344.8 ms (20 timeout extensions) | 29× |
 
-Range over the KASAN-kernel runs of 2026-11-25 (R0, R1, R2, R3 in [runs.md](runs.md)): `small` 0.4–0.5 ms C,
-0.4–2.8 ms RTL; `max` first run 372–722 ms C, 9,038–10,451 ms RTL (17–20 extensions); `max` after the stress
+Range over the KASAN-kernel runs of 2026-11-25 (R0, R1, R2, R3 in [runs.md](runs.md)): `small` 0.4–1.8 ms C,
+0.4–2.8 ms RTL; `max` first run 372–757 ms C, 9,038–10,451 ms RTL (17–20 extensions); `max` after the stress
 338–786 ms C, 9,100–10,345 ms RTL. At a few ms, `small` is mostly scheduling noise on a loaded host.
 
 The small case is dominated by the device's fixed virtual-time cost (1 µs + 2 ns per block) and the interrupt
 path. For the max case the RTL backend costs about 1.1–1.25 µs per block. On the host, `mxdot_tool --rtl` (`make rtl-test`)
 costs about 0.9–1.2 µs per block when streamed (one block per Verilated cycle) and 1.7–2.7 µs per isolated call
-(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25: 955 / 1,766 ns in R2 (`out/wt1/check/rtl-test.log`), 1,012 / 2,183 ns in R0
+(latency 2 plus handshake), depending on host load. Measured values on 2026-11-25: 955 / 1,766 ns in R2 (`out/wt1/check/rtl-test.log`), 936 / 1,730 ns in R3, 1,012 / 2,183 ns in R0
 (`out/rtl-test-fix-wt.log`), 1,234 / 2,676 ns in the recheck's `make rtl-test`, 920 / 1,706 ns on a less loaded host
 (`out/rtl-test-3e73790.log`).
 

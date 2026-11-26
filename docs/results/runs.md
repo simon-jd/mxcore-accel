@@ -13,7 +13,7 @@ Runs on 2026-11-25, all from a clean detached worktree with
 | R0, round-1 recheck fixes | `c43373e` | 14-25 | below |
 | R1, round-2 recheck | `ebfb339` | 27-32 | `docs/review/recheck.md`, "Reproduction table" (that run used network sources; its C/KCSAN run 1 failed on the KCSAN filter, recheck I-1) |
 | R2, round-2 fixes, data run | `4533804` | ~35 | below |
-| R3, round-2 fixes, final | see `docs/review/fix-notes.md` | | below |
+| R3, round-2 fixes, final | `bf715ae` | 29-39 | below (its C/KCSAN run had the core-IRQ KCSAN report of recheck I-1 again, with the idle task interrupted; classified `other`) |
 
 Ranges quoted in README and `docs/results/` are min-max over R0-R3 (R1's values as the recheck reported them).
 
@@ -284,6 +284,131 @@ kill_inflight: killed with 0 jobs on the ring, bystander ok, device completed 12
 kill_inflight: kmemleak clean
 stress: 60s, 2434 ok, 8 -ETIMEDOUT, 0 -EIO, 448 abandoned; 44 kills, 21 stalls (5 >= 1000 ms), 33 irq drops, 33 delay changes; resets +9, lost irqs +32
 max: 256x256x4096 seq 3190 bit-exact, 10344.8 ms submit to done, backend rtl, timeout extensions +20, resets +0
+stress: kmemleak clean
+MXCORE-TEST: PASS
+```
+
+## R3: bf715ae (final)
+
+```
+fetch-sources          ok   (3s)
+devbox                 ok   (1s)
+host-test              ok   (1s)
+ref-vs-h1              ok   (0s)
+rtl-backend            ok   (5s)
+rtl-test               ok   (0s)
+qemu                   ok   (40s)
+qtest-c                ok   (1s)
+qtest-rtl              ok   (1s)
+kernel-kasan           ok   (196s)
+kernel-kcsan           ok   (172s)
+driver-kasan           ok   (4s)
+driver-kcsan           ok   (4s)
+guest-tests            ok   (17s)
+initramfs-c-kasan      ok   (1s)
+vm-c-kasan             ok   (100s)
+initramfs-c-kcsan      ok   (1s)
+vm-c-kcsan             ok   (100s)
+initramfs-rtl-kasan    ok   (1s)
+vm-rtl-kasan           ok   (116s)
+check-all: PASS
+```
+
+```
+PASS: 6000036 checks, 0 failures
+checked 7 mismatches 0 parse-errors 0
+test-check-serial: PASS
+test-guest-kmemleak: PASS
+test-doc-links: PASS
+test-fetch-sources: PASS
+ok 1 /x86_64/mxcore-accel/ids_and_defaults
+ok 2 /x86_64/mxcore-accel/single_gemm
+ok 3 /x86_64/mxcore-accel/ring_wraparound
+ok 4 /x86_64/mxcore-accel/bad_descriptor
+ok 5 /x86_64/mxcore-accel/reset_clears
+ok 6 /x86_64/mxcore-accel/fault_hooks
+ok 1 /x86_64/mxcore-accel/ids_and_defaults
+ok 2 /x86_64/mxcore-accel/single_gemm
+ok 3 /x86_64/mxcore-accel/ring_wraparound
+ok 4 /x86_64/mxcore-accel/bad_descriptor
+ok 5 /x86_64/mxcore-accel/reset_clears
+checked 101276 mismatches 0 parse-errors 0
+rtl: 101283 blocks one at a time (1730 ns each), streamed (936 ns each), 405185 cycles
+checked 101283 mismatches 0 parse-errors 0
+```
+
+Serial `serial-c-kasan.log`:
+
+```
+probe: kmemleak clean
+small: 4x4x64 seq 1 bit-exact, 1.8 ms submit to done, backend c, timeout extensions +0, resets +0
+max: 256x256x4096 seq 2 bit-exact, 757.2 ms submit to done, backend c, timeout extensions +0, resets +0
+multi: 4 processes x 16 jobs ok, completed seq 2 -> 66
+bad: 19 invalid submits rejected, device untouched
+close_queued: job completed after handles closed, BOs freed
+close_queued: kmemleak clean
+wait_timeout: -ETIMEDOUT while stalled, completed after
+lost_irq: recovered after 509 ms without a reset, next 4 jobs in 3 ms
+reset_waiting: pid 177 status -110 after 744 ms
+reset_waiting: pid 178 status 0 after 769 ms
+reset_waiting: 1 ok, 1 -ETIMEDOUT, 0 -EIO, resets 0 -> 1
+stall_inflight: stall set 335 ms after submit, PROGRESS last moved at 304 ms, reset at 1026 ms: 692 ms after the device stopped (job_timeout_ms 500), extensions +0, backend c
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 602 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+kill_inflight: killed with 0 jobs on the ring, bystander ok, device completed 12 descriptors, everything freed
+kill_inflight: kmemleak clean
+stress: 60s, 5741 ok, 8 -ETIMEDOUT, 0 -EIO, 978 abandoned; 44 kills, 21 stalls (5 >= 1000 ms), 34 irq drops, 33 delay changes; resets +8, lost irqs +34
+max: 256x256x4096 seq 7031 bit-exact, 479.7 ms submit to done, backend c, timeout extensions +0, resets +0
+stress: kmemleak clean
+MXCORE-TEST: PASS
+```
+
+Serial `serial-c-kcsan.log`:
+
+```
+probe: kmemleak clean
+small: 4x4x64 seq 1 bit-exact, 2.4 ms submit to done, backend c, timeout extensions +0, resets +0
+max: 256x256x4096 seq 2 bit-exact, 682.1 ms submit to done, backend c, timeout extensions +0, resets +0
+multi: 4 processes x 16 jobs ok, completed seq 2 -> 66
+bad: 19 invalid submits rejected, device untouched
+close_queued: job completed after handles closed, BOs freed
+close_queued: kmemleak clean
+wait_timeout: -ETIMEDOUT while stalled, completed after
+lost_irq: recovered after 503 ms without a reset, next 4 jobs in 1 ms
+reset_waiting: pid 179 status -110 after 757 ms
+reset_waiting: pid 180 status 0 after 763 ms
+reset_waiting: 1 ok, 1 -ETIMEDOUT, 0 -EIO, resets 0 -> 1
+stall_inflight: stall set 329 ms after submit, PROGRESS last moved at 304 ms, reset at 1038 ms: 709 ms after the device stopped (job_timeout_ms 500), extensions +0, backend c
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 601 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+kill_inflight: killed with 0 jobs on the ring, bystander ok, device completed 12 descriptors, everything freed
+kill_inflight: kmemleak clean
+BUG: KCSAN: data-race in __synchronize_hardirq / handle_irq_event
+stress: 60s, 5403 ok, 7 -ETIMEDOUT, 0 -EIO, 871 abandoned; 44 kills, 21 stalls (5 >= 1000 ms), 34 irq drops, 33 delay changes; resets +8, lost irqs +36
+max: 256x256x4096 seq 6568 bit-exact, 883.5 ms submit to done, backend c, timeout extensions +0, resets +0
+stress: kmemleak clean
+MXCORE-TEST: PASS
+```
+
+Serial `serial-rtl-kasan.log`:
+
+```
+probe: kmemleak clean
+small: 4x4x64 seq 1 bit-exact, 0.4 ms submit to done, backend rtl, timeout extensions +0, resets +0
+max: 256x256x4096 seq 2 bit-exact, 10069.9 ms submit to done, backend rtl, timeout extensions +19, resets +0
+multi: 4 processes x 16 jobs ok, completed seq 2 -> 66
+bad: 19 invalid submits rejected, device untouched
+close_queued: job completed after handles closed, BOs freed
+close_queued: kmemleak clean
+wait_timeout: -ETIMEDOUT while stalled, completed after
+lost_irq: recovered after 502 ms without a reset, next 4 jobs in 5 ms
+reset_waiting: pid 176 status -110 after 726 ms
+reset_waiting: pid 177 status 0 after 746 ms
+reset_waiting: 1 ok, 1 -ETIMEDOUT, 0 -EIO, resets 0 -> 1
+stall_inflight: stall set 329 ms after submit, PROGRESS last moved at 301 ms, reset at 1042 ms: 713 ms after the device stopped (job_timeout_ms 500), extensions +0, backend rtl
+pause_at_timeout: job paused 600 ms (job_timeout_ms 500) finished after 601 ms, status 0, timeout handler +1, finished during probe +1, timeouts +0, resets +0
+kill_inflight: killed with 8 jobs on the ring, bystander ok, device completed 12 descriptors, everything freed
+kill_inflight: kmemleak clean
+stress: 60s, 2664 ok, 8 -ETIMEDOUT, 0 -EIO, 435 abandoned; 44 kills, 21 stalls (5 >= 1000 ms), 35 irq drops, 33 delay changes; resets +9, lost irqs +37
+max: 256x256x4096 seq 3416 bit-exact, 9778.8 ms submit to done, backend rtl, timeout extensions +19, resets +0
 stress: kmemleak clean
 MXCORE-TEST: PASS
 ```
